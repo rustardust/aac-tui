@@ -1,0 +1,501 @@
+use std::collections::HashSet;
+use std::process::Command;
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+}
+
+impl Device {
+    pub fn label(&self) -> String {
+        let state = match self.state.as_str() {
+            "device" => "在线",
+            "unauthorized" => "未授权（看手机弹窗）",
+            "offline" => "离线",
+            other => other,
+        };
+        if self.model.is_empty() {
+            format!("{} · {}", self.serial, state)
+        } else {
+            format!("{} · {} · {}", self.serial, self.model, state)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PkgState {
+    pub installed: bool,
+    pub enabled: Option<i32>,
+    pub suspended: bool,
+    pub stopped: bool,
+}
+
+impl PkgState {
+    pub fn describe(&self) -> String {
+        if !self.installed {
+            return "未安装".to_string();
+        }
+        let head = match self.enabled {
+            Some(1) => "启用中",
+            Some(2) | Some(3) => "已停用",
+            Some(4) => "停用到首次使用",
+            Some(0) => "默认（启用）",
+            Some(_) => "状态未知",
+            None => "状态未知",
+        };
+        let mut s = head.to_string();
+        if self.suspended {
+            s.push_str(" · 已挂起");
+        }
+        if self.stopped && matches!(self.enabled, Some(2) | Some(3)) {
+            s.push_str(" · 已停止");
+        }
+        s
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.installed && !self.suspended && !matches!(self.enabled, Some(2) | Some(3) | Some(4))
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.installed && (self.suspended || matches!(self.enabled, Some(2) | Some(3) | Some(4)))
+    }
+}
+
+pub fn list_devices(adb: &str) -> Result<Vec<Device>, String> {
+    let out = Command::new(adb)
+        .args(["devices", "-l"])
+        .output()
+        .map_err(|e| format!("无法运行 adb（{adb}）：{e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut devices = Vec::new();
+    for line in text.lines().skip(1) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let serial = parts.next().unwrap_or("").to_string();
+        let state = parts.next().unwrap_or("").to_string();
+        if serial.is_empty() {
+            continue;
+        }
+        let model = line
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix("model:"))
+            .unwrap_or("")
+            .replace('_', " ");
+        devices.push(Device { serial, state, model });
+    }
+    Ok(devices)
+}
+
+fn run(adb: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(adb)
+        .args(args)
+        .output()
+        .map_err(|e| format!("无法运行 adb：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if err.is_empty() { stdout.trim().to_string() } else { err };
+        return Err(if msg.is_empty() { format!("adb 退出码 {}", out.status) } else { msg });
+    }
+    Ok(stdout)
+}
+
+fn shell(adb: &str, serial: &str, cmd: &str) -> Result<String, String> {
+    run(adb, &["-s", serial, "shell", cmd])
+}
+
+pub fn list_packages(adb: &str, serial: &str, disabled_only: bool) -> Result<Vec<String>, String> {
+    let cmd = if disabled_only {
+        "pm list packages --user 0 -d"
+    } else {
+        "pm list packages --user 0"
+    };
+    let out = shell(adb, serial, cmd)?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("package:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+#[derive(Clone, Debug)]
+pub struct PackageEntry {
+    pub pkg: String,
+    pub system: bool,
+    pub disabled: bool,
+}
+
+/// 全机包列表（带 APK 路径），用于「发现」页扫表外包。
+pub fn list_packages_full(
+    adb: &str,
+    serial: &str,
+) -> Result<Vec<PackageEntry>, String> {
+    let out = shell(adb, serial, "pm list packages -f --user 0")?;
+    let disabled: HashSet<String> = list_packages(adb, serial, true)?.into_iter().collect();
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let Some(rest) = line.trim().strip_prefix("package:") else {
+            continue;
+        };
+        let Some((path, pkg)) = rest.rsplit_once('=') else {
+            continue;
+        };
+        let pkg = pkg.trim();
+        if pkg.is_empty() {
+            continue;
+        }
+        entries.push(PackageEntry {
+            pkg: pkg.to_string(),
+            system: is_system_path(path.trim()),
+            disabled: disabled.contains(pkg),
+        });
+    }
+    Ok(entries)
+}
+
+fn is_system_path(path: &str) -> bool {
+    ["/system", "/system_ext", "/product", "/vendor", "/odm", "/apex"]
+        .iter()
+        .any(|p| path.starts_with(p))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PkgDetail {
+    pub pkg: String,
+    pub version: String,
+    pub code_path: String,
+    pub flags: String,
+    pub uid: String,
+    pub installer: String,
+    pub permissions: Vec<String>,
+}
+
+pub fn package_detail(adb: &str, serial: &str, pkg: &str) -> Result<PkgDetail, String> {
+    let out = shell(adb, serial, &format!("dumpsys package {pkg}"))?;
+    if out.contains("Unable to find package") {
+        return Err(format!("{pkg} 没有安装"));
+    }
+    let mut d = PkgDetail { pkg: pkg.to_string(), ..Default::default() };
+    let mut in_perms = false;
+    for line in out.lines() {
+        let t = line.trim();
+        if d.version.is_empty() {
+            if let Some(v) = t.strip_prefix("versionName=") {
+                d.version = v.trim().to_string();
+            }
+        }
+        if d.code_path.is_empty() {
+            if let Some(v) = t.strip_prefix("codePath=") {
+                d.code_path = v.trim().to_string();
+            }
+        }
+        if d.uid.is_empty() {
+            if let Some(v) = t.strip_prefix("userId=") {
+                d.uid = v.trim().to_string();
+            }
+        }
+        if d.flags.is_empty() {
+            if let Some(v) = t.strip_prefix("pkgFlags=[") {
+                d.flags = v.split(']').next().unwrap_or("").trim().to_string();
+            }
+        }
+        if d.installer.is_empty() {
+            if let Some(v) = t.strip_prefix("installerPackageName=") {
+                d.installer = v.trim().to_string();
+            }
+        }
+        if t == "requested permissions:" {
+            in_perms = true;
+            continue;
+        }
+        if in_perms {
+            if t.is_empty() {
+                continue;
+            }
+            if t.ends_with(':') && !t.starts_with("android.permission.") {
+                in_perms = false;
+                continue;
+            }
+            if (t.starts_with("android.permission.") || t.starts_with("com."))
+                && is_sensitive_perm(t)
+                && !d.permissions.iter().any(|p| p == t)
+            {
+                d.permissions.push(t.to_string());
+            }
+        }
+    }
+    Ok(d)
+}
+
+fn is_sensitive_perm(perm: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "SMS",
+        "PHONE",
+        "LOCATION",
+        "CALL",
+        "CONTACTS",
+        "BOOT_COMPLETED",
+        "RECORD_AUDIO",
+        "CAMERA",
+        "READ_DEVICE",
+        "WRITE_SETTINGS",
+        "PACKAGE_USAGE",
+    ];
+    KEYS.iter().any(|k| perm.contains(k))
+}
+
+pub fn pkg_state(adb: &str, serial: &str, pkg: &str) -> Result<PkgState, String> {
+    let out = shell(adb, serial, &format!("dumpsys package {pkg}"))?;
+    if out.contains("Unable to find package") {
+        return Ok(PkgState::default());
+    }
+    let mut state = PkgState { installed: true, ..Default::default() };
+    for line in out.lines() {
+        if line.trim_start().starts_with("User 0:") {
+            state.enabled = extract_i32(line, "enabled=");
+            state.stopped = line.contains("stopped=true");
+            state.suspended = line.contains("suspended=true");
+            break;
+        }
+    }
+    if state.enabled.is_none() {
+        state.enabled = extract_i32(&out, "enabled=");
+    }
+    if !state.suspended {
+        state.suspended = out.contains("suspended=true");
+    }
+    Ok(state)
+}
+
+fn extract_i32(text: &str, key: &str) -> Option<i32> {
+    let idx = text.find(key)? + key.len();
+    let digits: String = text[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+pub fn disable_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String> {
+    shell(adb, serial, &format!("pm disable-user --user 0 {pkg}"))
+}
+
+pub fn enable_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String> {
+    shell(adb, serial, &format!("pm enable {pkg}"))
+}
+
+pub fn valid_pkg(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+pub fn launch_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String> {
+    if !valid_pkg(pkg) {
+        return Err("包名不合法".to_string());
+    }
+    shell(
+        adb,
+        serial,
+        &format!("monkey -p {pkg} -c android.intent.category.LAUNCHER 1"),
+    )
+}
+
+pub fn force_stop(adb: &str, serial: &str, pkg: &str) -> Result<String, String> {
+    if !valid_pkg(pkg) {
+        return Err("包名不合法".to_string());
+    }
+    shell(adb, serial, &format!("am force-stop {pkg}"))
+}
+
+pub fn clear_data(adb: &str, serial: &str, pkg: &str) -> Result<String, String> {
+    if !valid_pkg(pkg) {
+        return Err("包名不合法".to_string());
+    }
+    shell(adb, serial, &format!("pm clear --user 0 {pkg}"))
+}
+
+pub fn uninstall_pkg(
+    adb: &str,
+    serial: &str,
+    pkg: &str,
+    keep_data: bool,
+) -> Result<String, String> {
+    if !valid_pkg(pkg) {
+        return Err("包名不合法".to_string());
+    }
+    let keep = if keep_data { "-k " } else { "" };
+    shell(adb, serial, &format!("pm uninstall {keep}--user 0 {pkg}"))
+}
+
+pub fn restore_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String> {
+    if !valid_pkg(pkg) {
+        return Err("包名不合法".to_string());
+    }
+    shell(adb, serial, &format!("cmd package install-existing --user 0 {pkg}"))
+}
+
+pub fn is_system_package(adb: &str, serial: &str, pkg: &str) -> Result<bool, String> {
+    let out = shell(adb, serial, "pm list packages -s --user 0")?;
+    Ok(out
+        .lines()
+        .any(|l| l.trim().strip_prefix("package:") == Some(pkg)))
+}
+
+/// 读当前前台 Activity：先看 window，失败再看 activity。
+pub fn foreground_activity(adb: &str, serial: &str) -> Option<(String, String)> {
+    if let Ok(out) = shell(adb, serial, "dumpsys window windows") {
+        if let Some(v) = parse_focus(&out) {
+            return Some(v);
+        }
+    }
+    let out = shell(adb, serial, "dumpsys activity activities").ok()?;
+    parse_focus(&out)
+}
+
+fn parse_focus(text: &str) -> Option<(String, String)> {
+    for line in text.lines() {
+        if !(line.contains("mCurrentFocus")
+            || line.contains("mFocusedApp")
+            || line.contains("mResumedActivity")
+            || line.contains("topResumedActivity"))
+        {
+            continue;
+        }
+        for token in line.split_whitespace() {
+            let token = token.trim_matches(|c| c == '{' || c == '}' || c == ',');
+            let Some((pkg, activity)) = token.split_once('/') else {
+                continue;
+            };
+            if !valid_pkg(pkg) {
+                continue;
+            }
+            let activity = if let Some(rest) = activity.strip_prefix('.') {
+                format!("{pkg}.{rest}")
+            } else {
+                activity.to_string()
+            };
+            return Some((pkg.to_string(), activity));
+        }
+    }
+    None
+}
+
+/// Android 版本 → `service call package` 的卸载限制 opcode（参考 gjgjxweb）。
+fn uninstall_lock_op(sdk: u32) -> Option<u32> {
+    match sdk {
+        25 => Some(145),
+        26 | 27 => Some(151),
+        28 => Some(152),
+        29 => Some(151),
+        30 => Some(156),
+        31 | 32 => Some(136),
+        33 => Some(133),
+        34 => Some(134),
+        35 => Some(138),
+        36 => Some(139),
+        _ => None,
+    }
+}
+
+fn parse_service_words(text: &str) -> Vec<u32> {
+    let mut words = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || c == ':') {
+        let token = token.trim();
+        if token.len() == 8 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(v) = u32::from_str_radix(token, 16) {
+                words.push(v);
+            }
+        }
+    }
+    words
+}
+
+/// 读/改第三方应用的「卸载锁定」。`set=None` 只读。
+pub fn uninstall_lock(
+    adb: &str,
+    serial: &str,
+    pkg: &str,
+    set: Option<bool>,
+) -> Result<bool, String> {
+    if !valid_pkg(pkg) {
+        return Err("包名不合法".to_string());
+    }
+    if is_system_package(adb, serial, pkg)? {
+        return Err("卸载锁定只适用于第三方应用".to_string());
+    }
+    let sdk_out = shell(adb, serial, "getprop ro.build.version.sdk")?;
+    let sdk: u32 = sdk_out.trim().parse().map_err(|_| "读不到 Android SDK 版本".to_string())?;
+    let op = uninstall_lock_op(sdk)
+        .ok_or_else(|| format!("Android {sdk} 没有已验证的卸载限制接口，已停止操作"))?;
+    let query = || -> Result<bool, String> {
+        let out = shell(
+            adb,
+            serial,
+            &format!("service call package {} s16 {pkg} i32 0", op + 1),
+        )?;
+        let words = parse_service_words(&out);
+        if words.first() != Some(&0) || !matches!(words.get(1), Some(0) | Some(1)) {
+            return Err("系统返回的卸载限制状态无法识别".to_string());
+        }
+        Ok(words[1] == 1)
+    };
+    let Some(value) = set else {
+        return query();
+    };
+    shell(
+        adb,
+        serial,
+        &format!(
+            "service call package {op} s16 {pkg} i32 {} i32 0",
+            if value { 1 } else { 0 }
+        ),
+    )?;
+    let actual = query()?;
+    if actual != value {
+        return Err("系统未接受卸载限制修改".to_string());
+    }
+    Ok(actual)
+}
+
+/// 参考 gjgjxweb 的 Google 套件清单。
+pub const GOOGLE_PACKAGES: &[(&str, &str)] = &[
+    ("商店", "com.android.vending"),
+    ("键盘", "com.google.android.inputmethod.latin"),
+    ("播客", "com.google.android.apps.podcasts"),
+    ("邮箱", "com.google.android.gm"),
+    ("服务", "com.google.android.gms"),
+    ("备份", "com.google.android.backuptransport"),
+    ("云盘", "com.google.android.apps.docs"),
+    ("搜索", "com.google.android.googlequicksearchbox"),
+    ("框架", "com.google.android.gsf"),
+    ("电影", "com.google.android.videos"),
+    ("相册", "com.google.android.apps.photos"),
+    ("地图", "com.google.android.apps.maps"),
+    ("音乐", "com.google.android.music"),
+    ("Pay", "com.google.android.apps.walletnfcrel"),
+    ("One", "com.google.android.apps.subscriptions.red"),
+    ("Duo", "com.google.android.apps.tachyon"),
+    ("Chrome", "com.android.chrome"),
+    ("YouTube", "com.google.android.youtube"),
+    ("YT Music", "com.google.android.apps.youtube.music"),
+];
+
+
+/// 会坏了功能的包，和 AAC 引擎里的 NEVER 保持一致。
+pub const NEVER: &[&str] = &[
+    "com.heytap.quicksearchbox",
+    "com.coloros.assistantscreen",
+    "com.android.systemui",
+    "com.vivo.systemuiplugin",
+    "com.heytap.market",
+    "com.xiaomi.market",
+    "com.hihonor.appmarket",
+    "com.oplus.appdetail",
+];

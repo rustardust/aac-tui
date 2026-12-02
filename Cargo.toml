@@ -1,0 +1,16 @@
+[package]
+name = "aac-tui"
+version = "0.1.1"
+edition = "2021"
+description = "肉呆去广告 · 终端界面：跑 AAC 流程、按表单筛选并停用包、记录可回滚"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+lto = true
+strip = true

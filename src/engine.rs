@@ -1,0 +1,511 @@
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::adb;
+use crate::journal::{self, Entry};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkAction {
+    Disable,
+    Enable,
+    Restore,
+}
+
+impl BulkAction {
+    pub fn verb(self) -> &'static str {
+        match self {
+            BulkAction::Disable => "disable",
+            BulkAction::Enable => "enable",
+            BulkAction::Restore => "restore",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BulkAction::Disable => "停用",
+            BulkAction::Enable => "启用",
+            BulkAction::Restore => "恢复",
+        }
+    }
+
+    pub fn past(self) -> &'static str {
+        match self {
+            BulkAction::Disable => "已停用",
+            BulkAction::Enable => "已启用",
+            BulkAction::Restore => "已恢复",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PkgAction {
+    Launch,
+    ForceStop,
+    Enable,
+    Disable,
+    ClearData,
+    UninstallKeep,
+    Uninstall,
+    Restore,
+    ToggleLock,
+    Info,
+}
+
+impl PkgAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            PkgAction::Launch => "运行",
+            PkgAction::ForceStop => "强行停止",
+            PkgAction::Enable => "启用",
+            PkgAction::Disable => "停用",
+            PkgAction::ClearData => "清除数据",
+            PkgAction::UninstallKeep => "卸载（保留数据）",
+            PkgAction::Uninstall => "卸载（含数据）",
+            PkgAction::Restore => "恢复系统软件",
+            PkgAction::ToggleLock => "卸载锁定（切换）",
+            PkgAction::Info => "软件信息",
+        }
+    }
+
+    pub fn destructive(self) -> bool {
+        matches!(
+            self,
+            PkgAction::ClearData | PkgAction::UninstallKeep | PkgAction::Uninstall
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum JobKind {
+    Flow(usize),
+    Status,
+}
+
+pub enum Msg {
+    Line(String),
+    Done { kind: JobKind, code: i32, output: String },
+    PkgData { installed: Vec<String>, disabled: Vec<String> },
+    DiscoverData(Vec<adb::PackageEntry>),
+    Bulk { pkg: String, ok: bool, msg: String },
+    BulkDone { label: String },
+    PkgAction { pkg: String, action: PkgAction, ok: bool, msg: String },
+    Foreground(Option<(String, String)>),
+    FgMeta { pkg: String, system: Option<bool>, state: Option<adb::PkgState> },
+    AdbRestarted(Result<String, String>),
+    Error(String),
+}
+
+pub struct Running {
+    pub label: String,
+    child: Arc<Mutex<Child>>,
+    pub started: Instant,
+}
+
+impl Running {
+    pub fn elapsed(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    pub fn kill(&self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+        }
+    }
+}
+
+fn spawn_reader<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    is_err: bool,
+    tx: Sender<Msg>,
+    shared: Arc<Mutex<String>>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            let text = if is_err { format!("[err] {line}") } else { line };
+            if let Ok(mut buf) = shared.lock() {
+                if buf.len() < 4_000_000 {
+                    buf.push_str(&text);
+                    buf.push('\n');
+                }
+            }
+            let _ = tx.send(Msg::Line(text));
+        }
+    })
+}
+
+pub fn spawn_stream(
+    kind: JobKind,
+    program: &str,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+    tx: Sender<Msg>,
+) -> Result<Running, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = &cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 {program}：{e}"))?;
+
+    let stdout = child.stdout.take().ok_or("拿不到子进程 stdout")?;
+    let stderr = child.stderr.take().ok_or("拿不到子进程 stderr")?;
+    let shared = Arc::new(Mutex::new(String::new()));
+
+    let read_out = spawn_reader(stdout, false, tx.clone(), shared.clone());
+    let read_err = spawn_reader(stderr, true, tx.clone(), shared.clone());
+
+    let child = Arc::new(Mutex::new(child));
+    let monitor_child = child.clone();
+    let monitor_tx = tx.clone();
+    let label = match &kind {
+        JobKind::Flow(_) => "AAC 流程".to_string(),
+        JobKind::Status => "读取设备状态".to_string(),
+    };
+    thread::spawn(move || loop {
+        let status = match monitor_child.lock() {
+            Ok(mut c) => c.try_wait().ok().flatten(),
+            Err(_) => None,
+        };
+        if let Some(st) = status {
+            let _ = read_out.join();
+            let _ = read_err.join();
+            let output = shared.lock().map(|s| s.clone()).unwrap_or_default();
+            let _ = monitor_tx.send(Msg::Done {
+                kind: kind.clone(),
+                code: st.code().unwrap_or(-1),
+                output,
+            });
+            return;
+        }
+        thread::sleep(Duration::from_millis(150));
+    });
+
+    Ok(Running { label, child, started: Instant::now() })
+}
+
+pub fn spawn_pkg_query(adb_bin: String, serial: String, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        match (
+            adb::list_packages(&adb_bin, &serial, false),
+            adb::list_packages(&adb_bin, &serial, true),
+        ) {
+            (Ok(installed), Ok(disabled)) => {
+                let _ = tx.send(Msg::PkgData { installed, disabled });
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                let _ = tx.send(Msg::Error(format!("读取包列表失败：{e}")));
+            }
+        }
+    });
+}
+
+pub fn spawn_discover_query(adb_bin: String, serial: String, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        match adb::list_packages_full(&adb_bin, &serial) {
+            Ok(list) => {
+                let _ = tx.send(Msg::DiscoverData(list));
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::Error(format!("扫描全机包失败：{e}")));
+            }
+        }
+    });
+}
+
+pub fn spawn_foreground(adb_bin: String, serial: String, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let focus = adb::foreground_activity(&adb_bin, &serial);
+        let _ = tx.send(Msg::Foreground(focus));
+    });
+}
+
+/// 补一次前台包的元信息：系统/用户 + 当前启停状态。放到后台，避免卡界面。
+pub fn spawn_fg_meta(adb_bin: String, serial: String, pkg: String, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let system = adb::is_system_package(&adb_bin, &serial, &pkg).ok();
+        let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
+        let _ = tx.send(Msg::FgMeta { pkg, system, state });
+    });
+}
+
+/// 刷新 USB/ADB：先杀 server 再启动，然后由 App 重新枚举设备。
+pub fn spawn_adb_restart(adb_bin: String, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let run = |args: &[&str]| {
+            Command::new(&adb_bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+        };
+        if let Err(e) = run(&["kill-server"]) {
+            let _ = tx.send(Msg::AdbRestarted(Err(format!("adb kill-server 失败：{e}"))));
+            return;
+        }
+        match run(&["start-server"]) {
+            Ok(out) if out.status.success() => {
+                let _ = tx.send(Msg::AdbRestarted(Ok("adb server 已重启".to_string())));
+            }
+            Ok(out) => {
+                let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let _ = tx.send(Msg::AdbRestarted(Err(format!(
+                    "adb start-server 退出码 {:?}：{detail}",
+                    out.status.code()
+                ))));
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::AdbRestarted(Err(format!("adb start-server 失败：{e}"))));
+            }
+        }
+    });
+}
+
+fn now_ts() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn spawn_bulk(
+    adb_bin: String,
+    serial: String,
+    items: Vec<(String, BulkAction)>,
+    label: String,
+    stage: String,
+    journal_path: PathBuf,
+    tx: Sender<Msg>,
+) {
+    thread::spawn(move || {
+        for (pkg, action) in items {
+            let prev = adb::pkg_state(&adb_bin, &serial, &pkg)
+                .map(|s| s.describe())
+                .unwrap_or_else(|_| "?".to_string());
+            let result = match action {
+                BulkAction::Disable => adb::disable_pkg(&adb_bin, &serial, &pkg),
+                BulkAction::Enable => adb::enable_pkg(&adb_bin, &serial, &pkg),
+                BulkAction::Restore => adb::restore_pkg(&adb_bin, &serial, &pkg),
+            };
+            thread::sleep(Duration::from_millis(180));
+            let after_state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
+            let after = after_state
+                .as_ref()
+                .map(|s| s.describe())
+                .unwrap_or_else(|| "?".to_string());
+            let (ok, msg) = match result {
+                Ok(out) => {
+                    let verified = match action {
+                        BulkAction::Disable => {
+                            after_state.as_ref().map(|s| s.is_disabled()).unwrap_or(false)
+                        }
+                        BulkAction::Enable | BulkAction::Restore => {
+                            after_state.as_ref().map(|s| s.is_active()).unwrap_or(false)
+                        }
+                    };
+                    if verified {
+                        (true, format!("{}. 现在：{after}", action.past()))
+                    } else {
+                        let detail = out.trim().lines().last().unwrap_or("").to_string();
+                        (false, format!("命令已执行，但状态仍为「{after}」{detail}"))
+                    }
+                }
+                Err(e) => (false, e),
+            };
+            let entry = Entry {
+                ts: now_ts(),
+                serial: serial.clone(),
+                pkg: pkg.clone(),
+                stage: stage.clone(),
+                action: action.verb().to_string(),
+                ok,
+                prev,
+                now: after.clone(),
+                note: msg.clone(),
+            };
+            if let Err(e) = journal::append(&journal_path, &entry) {
+                let _ = tx.send(Msg::Error(format!("写记录失败：{e}")));
+            }
+            let _ = tx.send(Msg::Bulk { pkg, ok, msg });
+        }
+        let _ = tx.send(Msg::BulkDone { label });
+    });
+}
+
+pub fn spawn_pkg_action(
+    adb_bin: String,
+    serial: String,
+    pkg: String,
+    action: PkgAction,
+    stage: String,
+    journal_path: PathBuf,
+    tx: Sender<Msg>,
+) {
+    thread::spawn(move || {
+        let mut prev = adb::pkg_state(&adb_bin, &serial, &pkg)
+            .map(|s| s.describe())
+            .unwrap_or_else(|_| "?".to_string());
+        let mut journal_action = match action {
+            PkgAction::Launch => "launch",
+            PkgAction::ForceStop => "stop",
+            PkgAction::Enable => "enable",
+            PkgAction::Disable => "disable",
+            PkgAction::ClearData => "clear",
+            PkgAction::UninstallKeep => "uninstall-keep",
+            PkgAction::Uninstall => "uninstall",
+            PkgAction::Restore => "restore",
+            PkgAction::ToggleLock => "lock",
+            PkgAction::Info => "info",
+        }
+        .to_string();
+
+        let (ok, msg, after) = match action {
+            PkgAction::Launch => match adb::launch_pkg(&adb_bin, &serial, &pkg) {
+                Ok(out) => {
+                    let failed = out.contains("No activities found")
+                        || out.contains("aborted")
+                        || out.contains("Error");
+                    if failed {
+                        (false, format!("没有可启动的界面：{}", out.trim()), prev.clone())
+                    } else {
+                        (true, "已发送启动请求".to_string(), prev.clone())
+                    }
+                }
+                Err(e) => (false, e, prev.clone()),
+            },
+            PkgAction::ForceStop => match adb::force_stop(&adb_bin, &serial, &pkg) {
+                Ok(_) => {
+                    thread::sleep(Duration::from_millis(120));
+                    let after = adb::pkg_state(&adb_bin, &serial, &pkg)
+                        .map(|s| s.describe())
+                        .unwrap_or_else(|_| "?".to_string());
+                    (true, "已强行停止".to_string(), after)
+                }
+                Err(e) => (false, e, prev.clone()),
+            },
+            PkgAction::Enable | PkgAction::Disable => {
+                let enabled = action == PkgAction::Enable;
+                let result = if enabled {
+                    adb::enable_pkg(&adb_bin, &serial, &pkg)
+                } else {
+                    adb::disable_pkg(&adb_bin, &serial, &pkg)
+                };
+                match result {
+                    Ok(out) => {
+                        thread::sleep(Duration::from_millis(180));
+                        let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
+                        let after = state
+                            .as_ref()
+                            .map(|s| s.describe())
+                            .unwrap_or_else(|| "?".to_string());
+                        let verified = state
+                            .as_ref()
+                            .map(|s| if enabled { s.is_active() } else { s.is_disabled() })
+                            .unwrap_or(false);
+                        let msg = if verified {
+                            format!("{}. 现在：{after}", if enabled { "已启用" } else { "已停用" })
+                        } else {
+                            let detail = out.trim().lines().last().unwrap_or("").to_string();
+                            format!("命令已执行，但状态仍为「{after}」{detail}")
+                        };
+                        (verified, msg, after)
+                    }
+                    Err(e) => (false, e, prev.clone()),
+                }
+            }
+            PkgAction::Info => (true, "已读取软件信息".to_string(), prev.clone()),
+            PkgAction::ClearData => match adb::clear_data(&adb_bin, &serial, &pkg) {
+                Ok(out) => {
+                    let ok = out.contains("Success");
+                    let msg = if ok {
+                        "数据已清除".to_string()
+                    } else {
+                        format!("清除失败：{}", out.trim())
+                    };
+                    (ok, msg, prev.clone())
+                }
+                Err(e) => (false, e, prev.clone()),
+            },
+            PkgAction::UninstallKeep | PkgAction::Uninstall => {
+                let keep = action == PkgAction::UninstallKeep;
+                match adb::uninstall_pkg(&adb_bin, &serial, &pkg, keep) {
+                    Ok(out) => {
+                        thread::sleep(Duration::from_millis(180));
+                        let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
+                        let after = state
+                            .as_ref()
+                            .map(|s| s.describe())
+                            .unwrap_or_else(|| "?".to_string());
+                        let ok = state.as_ref().map(|s| !s.installed).unwrap_or(false)
+                            || out.contains("Success");
+                        let msg = if ok {
+                            if keep {
+                                "已卸载，保留数据".to_string()
+                            } else {
+                                "已卸载".to_string()
+                            }
+                        } else {
+                            format!("卸载失败：{}", out.trim())
+                        };
+                        (ok, msg, after)
+                    }
+                    Err(e) => (false, e, prev.clone()),
+                }
+            }
+            PkgAction::Restore => match adb::restore_pkg(&adb_bin, &serial, &pkg) {
+                Ok(out) => {
+                    thread::sleep(Duration::from_millis(180));
+                    let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
+                    let after = state
+                        .as_ref()
+                        .map(|s| s.describe())
+                        .unwrap_or_else(|| "?".to_string());
+                    let ok = state.as_ref().map(|s| s.installed).unwrap_or(false)
+                        || out.contains("Success");
+                    let msg = if ok {
+                        "已恢复".to_string()
+                    } else {
+                        format!("恢复失败：{}", out.trim())
+                    };
+                    (ok, msg, after)
+                }
+                Err(e) => (false, e, prev.clone()),
+            },
+            PkgAction::ToggleLock => match adb::uninstall_lock(&adb_bin, &serial, &pkg, None) {
+                Ok(current) => {
+                    prev = if current { "卸载锁定：开" } else { "卸载锁定：关" }.to_string();
+                    match adb::uninstall_lock(&adb_bin, &serial, &pkg, Some(!current)) {
+                        Ok(now) => {
+                            journal_action = if now { "lock" } else { "unlock" }.to_string();
+                            let after = if now { "卸载锁定：开" } else { "卸载锁定：关" }.to_string();
+                            (true, format!("现在：{after}"), after)
+                        }
+                        Err(e) => (false, e, prev.clone()),
+                    }
+                }
+                Err(e) => (false, e, prev.clone()),
+            },
+        };
+
+        let entry = Entry {
+            ts: now_ts(),
+            serial: serial.clone(),
+            pkg: pkg.clone(),
+            stage: stage.clone(),
+            action: journal_action,
+            ok,
+            prev,
+            now: after,
+            note: msg.clone(),
+        };
+        if let Err(e) = journal::append(&journal_path, &entry) {
+            let _ = tx.send(Msg::Error(format!("写记录失败：{e}")));
+        }
+        let _ = tx.send(Msg::PkgAction { pkg, action, ok, msg });
+    });
+}

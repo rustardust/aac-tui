@@ -1,0 +1,882 @@
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Tabs,
+    Wrap,
+};
+use ratatui::Frame;
+
+use crate::app::{App, Modal, PkgStatus, StepState, Tab};
+
+const ACCENT: Color = Color::Cyan;
+const OK: Color = Color::Green;
+const WARN: Color = Color::Yellow;
+const BAD: Color = Color::Red;
+const DIM: Color = Color::DarkGray;
+const SEL_BG: Color = Color::Indexed(236);
+const SEL_FG: Color = Color::Indexed(253);
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .split(f.area());
+    draw_header(f, chunks[0], app);
+    match app.tab {
+        Tab::Flow => draw_flow(f, chunks[1], app),
+        Tab::Foreground => draw_foreground(f, chunks[1], app),
+        Tab::Packages => draw_packages(f, chunks[1], app),
+        Tab::Journal => draw_journal(f, chunks[1], app),
+        Tab::Discover => draw_discover(f, chunks[1], app),
+    }
+    draw_footer(f, chunks[2], app);
+    if let Some(modal) = &app.modal {
+        draw_modal(f, f.area(), app, modal);
+    }
+}
+
+fn spinner(tick: u64) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[(tick as usize) % FRAMES.len()]
+}
+
+fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let tabs = Tabs::new(vec![
+        Line::from(" 1 流程 "),
+        Line::from(" 2 前台 "),
+        Line::from(" 3 包筛选 "),
+        Line::from(" 4 发现 "),
+        Line::from(" 5 记录 "),
+    ])
+    .select(app.tab.index())
+    .style(Style::default().fg(DIM))
+    .highlight_style(
+        Style::default()
+            .fg(Color::Black)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(46)]).split(area);
+    f.render_widget(tabs, cols[0]);
+
+    let right = match &app.serial {
+        Some(serial) => {
+            let model = app
+                .info
+                .as_ref()
+                .map(|i| i.model.clone())
+                .unwrap_or_default();
+            if model.is_empty() {
+                serial.clone()
+            } else {
+                format!("{model} · {serial}")
+            }
+        }
+        None => "未选择设备".to_string(),
+    };
+    let busy = if let Some(r) = &app.running {
+        format!("{} {} {}s · ", spinner(app.tick), r.label, r.elapsed())
+    } else if let Some(b) = &app.bulk {
+        format!(
+            "{} {} {}/{} · ",
+            spinner(app.tick),
+            b.label,
+            b.done,
+            b.total
+        )
+    } else {
+        String::new()
+    };
+    let line = Line::from(vec![
+        Span::styled(busy, Style::default().fg(WARN)),
+        Span::styled(right, Style::default().fg(ACCENT)),
+    ]);
+    f.render_widget(Paragraph::new(line).alignment(Alignment::Right), cols[1]);
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
+    let status_style = if app.status.contains("失败")
+        || app.status.contains("错误")
+        || app.status.contains("不可用")
+        || app.status.contains("没找到")
+    {
+        Style::default().fg(BAD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let hint = match app.tab {
+        Tab::Flow => {
+            "Enter 执行 · F 连跑 · p 清单 · PgUp/PgDn 日志 · F5 刷新 adb · q 退出"
+        }
+        Tab::Foreground => "d 停用 · u 卸载 · o/Enter 菜单 · r 重读 · F5 刷新 adb",
+        Tab::Packages => {
+            "Space 选 · o 操作 · G Google · f 筛选 · d 停用 · e 启用 · l 表单 · F5 刷新"
+        }
+        Tab::Journal => "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · R 重载 · ? 帮助",
+        Tab::Discover => "o 操作 · i 加入表单 · d/e · Enter 详情 · / 搜索 · x 全部 · r 重扫",
+    };
+    let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
+    f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
+    f.render_widget(
+        Paragraph::new(hint).alignment(Alignment::Right).style(Style::default().fg(DIM)),
+        cols[1],
+    );
+}
+
+fn draw_flow(f: &mut Frame, area: Rect, app: &mut App) {
+    let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(5)]).split(area);
+    draw_overview(f, rows[0], app);
+
+    let cols = Layout::horizontal([Constraint::Percentage(43), Constraint::Percentage(57)])
+        .split(rows[1]);
+    draw_steps(f, cols[0], app);
+    draw_log(f, cols[1], app);
+}
+
+fn draw_overview(f: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(" 概览 ", Style::default().fg(ACCENT)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    match &app.info {
+        Some(i) => {
+            lines.push(Line::from(vec![
+                Span::styled("机型  ", Style::default().fg(DIM)),
+                Span::raw(format!("{} {} · Android {}", i.brand, i.model, i.android)),
+                Span::styled("   脚本  ", Style::default().fg(DIM)),
+                Span::styled(
+                    i.recipe
+                        .clone()
+                        .map(|r| if i.recipe_ok { r } else { format!("{r}（校验不通过）") })
+                        .unwrap_or_else(|| "无".to_string()),
+                    Style::default().fg(if i.recipe.is_some() && i.recipe_ok { OK } else { WARN }),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("快照  ", Style::default().fg(DIM)),
+                Span::raw(i.backup.clone().unwrap_or_else(|| "还没有".to_string())),
+                Span::styled("   开发者模式  ", Style::default().fg(DIM)),
+                Span::styled(
+                    if i.dev { "开" } else { "关" },
+                    Style::default().fg(if i.dev { WARN } else { OK }),
+                ),
+                Span::styled("   广告包  ", Style::default().fg(DIM)),
+                Span::raw(format!("{} 个 / 已挂起 {}", i.ads, i.ads_suspended)),
+            ]));
+            if i.recipe.is_none() {
+                lines.push(Line::from(Span::styled(
+                    "该机型没有脚本：流程可跳过，直接去 2 前台 / 3 包筛选 / 4 发现。",
+                    Style::default().fg(WARN),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "有脚本：可按 F 一次跑完；前台、包筛选、发现仍可单独用。",
+                    Style::default().fg(DIM),
+                )));
+            }
+        }
+        None => lines.push(Line::from(Span::styled(
+            "等待设备状态（按 s 重读 status-json）…",
+            Style::default().fg(DIM),
+        ))),
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_steps(f: &mut Frame, area: Rect, app: &mut App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(
+            format!(" 步骤 · {} ", app.repo.display()),
+            Style::default().fg(ACCENT),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let parts = Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).split(inner);
+
+    let items: Vec<ListItem> = app
+        .flow
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let (icon, color) = match step.state {
+                StepState::Pending => ("○", DIM),
+                StepState::Running => (spinner(app.tick), WARN),
+                StepState::Ok => ("✔", OK),
+                StepState::Failed => ("✖", BAD),
+            };
+            let risk = if step.mutating {
+                Span::styled(" 改", Style::default().fg(WARN))
+            } else {
+                Span::raw("")
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(icon, Style::default().fg(color)),
+                Span::raw(format!(" {}. {}", i + 1, step.title)),
+                risk,
+            ]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .bg(SEL_BG)
+                .fg(SEL_FG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    let mut state = ListState::default().with_selected(Some(app.flow.sel));
+    f.render_stateful_widget(list, parts[0], &mut state);
+
+    let step = app.flow.steps.get(app.flow.sel);
+    let cmd = app.preview_command(app.flow.sel);
+    let cmd_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(" 命令 ", Style::default().fg(DIM)));
+    let inner_cmd = cmd_block.inner(parts[1]);
+    f.render_widget(cmd_block, parts[1]);
+    let mut lines = vec![Line::raw(cmd)];
+    if let Some(s) = step {
+        if s.args.contains(&"$CHAN") && app.flow.chan_path.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "channels.tsv 未指定：先按 p 填路径（chan-scan 会生成）",
+                Style::default().fg(WARN),
+            )));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().fg(Color::Gray))
+            .wrap(Wrap { trim: false }),
+        inner_cmd,
+    );
+}
+
+fn draw_log(f: &mut Frame, area: Rect, app: &mut App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(
+            format!(
+                " 输出 · {} 行{} ",
+                app.flow.log.len(),
+                if app.flow.scroll_back > 0 { " · 已上翻" } else { "" }
+            ),
+            Style::default().fg(ACCENT),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let height = inner.height as usize;
+    let total = app.flow.log.len();
+    let back = app.flow.scroll_back.min(total.saturating_sub(1));
+    let end = total.saturating_sub(back);
+    let start = end.saturating_sub(height);
+    let lines: Vec<Line> = app
+        .flow
+        .log
+        .iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .map(|s| {
+            let style = if s.starts_with("✖") || s.starts_with("[err]") {
+                Style::default().fg(BAD)
+            } else if s.starts_with('▶') {
+                Style::default().fg(ACCENT)
+            } else if s.starts_with('✔') {
+                Style::default().fg(OK)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            Line::styled(s.clone(), style)
+        })
+        .collect();
+    if lines.is_empty() {
+        f.render_widget(
+            Paragraph::new("还没有输出。左栏选一步，Enter 执行。").style(Style::default().fg(DIM)),
+            inner,
+        );
+    } else {
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+fn status_style(status: PkgStatus) -> (&'static str, Style) {
+    match status {
+        PkgStatus::Unknown => ("待检测", Style::default().fg(DIM)),
+        PkgStatus::Missing => ("未安装", Style::default().fg(DIM)),
+        PkgStatus::Enabled => ("启用中", Style::default().fg(WARN)),
+        PkgStatus::Disabled => ("已停用", Style::default().fg(OK)),
+    }
+}
+
+fn status_label(status: PkgStatus) -> &'static str {
+    status_style(status).0
+}
+
+fn draw_foreground(f: &mut Frame, area: Rect, app: &mut App) {
+    let title = match &app.foreground {
+        Some((pkg, act)) => format!(" 前台 · 当前 {pkg}/{act} · 最近 {} 个 ", app.fg.items.len()),
+        None => " 前台 · 等待读取（r 重读，F5 刷新 adb） ".to_string(),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(title, Style::default().fg(ACCENT)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if app.fg.items.is_empty() {
+        f.render_widget(
+            Paragraph::new(
+                "还没有前台记录。先在手机上打开要检查的应用，或按 r 读取；\n\
+                 系统应用按 d 停用，用户应用按 u 卸载，Enter/o 打开完整操作菜单。",
+            )
+            .style(Style::default().fg(DIM)),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row> = app
+        .fg
+        .items
+        .iter()
+        .map(|it| {
+            let (text, style) = status_style(it.status);
+            Row::new(vec![
+                Cell::from(if it.current { "●" } else { " " })
+                    .style(Style::default().fg(if it.current { OK } else { DIM })),
+                Cell::from(it.pkg.clone()),
+                Cell::from(it.activity.clone()).style(Style::default().fg(DIM)),
+                Cell::from(match it.system {
+                    Some(true) => "系统",
+                    Some(false) => "用户",
+                    None => "检测中",
+                })
+                .style(Style::default().fg(DIM)),
+                Cell::from(Span::styled(text, style)),
+            ])
+        })
+        .collect();
+    let header = Row::new(vec!["", "包名", "当前活动", "类型", "状态"])
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Length(1),
+        Constraint::Length(38),
+        Constraint::Min(16),
+        Constraint::Length(6),
+        Constraint::Length(8),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .row_highlight_style(
+            Style::default()
+                .bg(SEL_BG)
+                .fg(SEL_FG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    let mut state = TableState::default().with_selected(Some(app.fg.sel));
+    f.render_stateful_widget(table, inner, &mut state);
+}
+
+fn draw_packages(f: &mut Frame, area: Rect, app: &mut App) {
+    let (total, installed, enabled, selected) = app.pkgs.counts();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(
+            format!(
+                " 表单：{} · 筛选 {} · 共 {total} · 已装 {installed} · 启用 {enabled} · 选中 {selected}{} ",
+                app.form_source,
+                app.pkgs.filter.label(),
+                match &app.foreground {
+                    Some((pkg, act)) => format!(" · 前台 {pkg}/{act}"),
+                    None => String::new(),
+                }
+            ),
+            Style::default().fg(ACCENT),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let visible = app.pkgs.visible();
+    if visible.is_empty() {
+        f.render_widget(
+            Paragraph::new(format!(
+                "这个筛选（{}）下没有包。按 f 换筛选。",
+                app.pkgs.filter.label()
+            ))
+            .style(Style::default().fg(DIM)),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row> = visible
+        .iter()
+        .map(|&idx| {
+            let item = &app.pkgs.items[idx];
+            let (text, style) = status_style(item.status);
+            Row::new(vec![
+                Cell::from(if item.selected { "[x]" } else { "[ ]" }),
+                Cell::from(item.pkg.clone()),
+                Cell::from(item.brand),
+                Cell::from(Span::styled(text, style)),
+                Cell::from(item.note.clone()).style(Style::default().fg(DIM)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec!["", "包名", "品牌", "状态", "说明"])
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Length(3),
+        Constraint::Length(40),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Min(10),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .row_highlight_style(
+            Style::default()
+                .bg(SEL_BG)
+                .fg(SEL_FG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    let mut state = TableState::default().with_selected(Some(app.pkgs.sel));
+    f.render_stateful_widget(table, inner, &mut state);
+}
+
+fn draw_discover(f: &mut Frame, area: Rect, app: &mut App) {
+    let d = &app.discover;
+    let visible = d.visible();
+    let title = if d.search {
+        format!(
+            " 发现 · 搜索：{}▏ · Enter 确认 / Esc 退出 ",
+            d.query
+        )
+    } else {
+        format!(
+            " 发现 · 扫描 {} · 关键词候选 {} · 当前显示 {}{} ",
+            d.scanned,
+            d.candidate_count(),
+            visible.len(),
+            if d.show_all { "（全部表外包）" } else { "" }
+        )
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(title, Style::default().fg(ACCENT)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if d.scanning {
+        f.render_widget(
+            Paragraph::new(format!("{} 正在扫描全机包…", spinner(app.tick)))
+                .style(Style::default().fg(WARN)),
+            inner,
+        );
+        return;
+    }
+    if visible.is_empty() {
+        let msg = if !d.query.is_empty() {
+            format!("没有包名包含「{}」的表外包。Esc 清空搜索。", d.query)
+        } else if d.scanned == 0 {
+            "还没有扫描结果。按 r 重新扫描，或先选设备。".to_string()
+        } else {
+            "没有命中关键词的表外包。按 x 显示全部，或按 / 搜索包名。".to_string()
+        };
+        f.render_widget(Paragraph::new(msg).style(Style::default().fg(DIM)), inner);
+        return;
+    }
+
+    let rows: Vec<Row> = visible
+        .iter()
+        .map(|&idx| {
+            let it = &app.discover.items[idx];
+            let (state, style) = if it.disabled {
+                ("已停用", Style::default().fg(OK))
+            } else {
+                ("启用中", Style::default().fg(WARN))
+            };
+            Row::new(vec![
+                Cell::from(it.pkg.clone()),
+                Cell::from(it.brand),
+                Cell::from(if it.system { "系统" } else { "用户" })
+                    .style(Style::default().fg(DIM)),
+                Cell::from(Span::styled(state, style)),
+                Cell::from(if it.hits.is_empty() {
+                    "—".to_string()
+                } else {
+                    it.hits.join("/")
+                })
+                .style(Style::default().fg(ACCENT)),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec!["包名", "品牌", "类型", "状态", "命中"])
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Length(40),
+        Constraint::Length(8),
+        Constraint::Length(4),
+        Constraint::Length(8),
+        Constraint::Min(10),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .row_highlight_style(
+            Style::default()
+                .bg(SEL_BG)
+                .fg(SEL_FG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    let mut state = TableState::default().with_selected(Some(app.discover.sel));
+    f.render_stateful_widget(table, inner, &mut state);
+}
+
+fn draw_journal(f: &mut Frame, area: Rect, app: &mut App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(
+            format!(
+                " 记录：{} · 共 {} 条 · 勾选 {} ",
+                app.journal_path.display(),
+                app.journal.entries.len(),
+                app.journal.checked.len()
+            ),
+            Style::default().fg(ACCENT),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let view = app.journal_view();
+    if view.is_empty() {
+        f.render_widget(
+            Paragraph::new("还没有记录。去「包筛选」里停用一个包，记录会写到这里。")
+                .style(Style::default().fg(DIM)),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row> = view
+        .iter()
+        .map(|&idx| {
+            let e = &app.journal.entries[idx];
+            let checked = app.journal.checked.contains(&idx);
+            let current = app
+                .journal
+                .latest
+                .get(&(e.serial.clone(), e.pkg.clone()))
+                .map(|a| match a.as_str() {
+                    "disable" => "停用",
+                    "enable" => "启用",
+                    _ => "?",
+                })
+                .unwrap_or("-");
+            let (mark, style) = if e.ok { ("✔", Style::default().fg(OK)) } else { ("✖", Style::default().fg(BAD)) };
+            Row::new(vec![
+                Cell::from(if checked { "[x]" } else { "[ ]" }),
+                Cell::from(e.ts.clone()).style(Style::default().fg(DIM)),
+                Cell::from(e.stage_label().to_string()).style(Style::default().fg(ACCENT)),
+                Cell::from(e.pkg.clone()),
+                Cell::from(e.action_label()),
+                Cell::from(Span::styled(mark, style)),
+                Cell::from(current.to_string()).style(Style::default().fg(if current == "停用" {
+                    WARN
+                } else {
+                    OK
+                })),
+            ])
+        })
+        .collect();
+
+    let header = Row::new(vec!["", "时间", "步骤", "包名", "操作", "结果", "当前"])
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Length(3),
+        Constraint::Length(19),
+        Constraint::Length(10),
+        Constraint::Length(36),
+        Constraint::Length(4),
+        Constraint::Length(4),
+        Constraint::Min(4),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .row_highlight_style(
+            Style::default()
+                .bg(SEL_BG)
+                .fg(SEL_FG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    let mut state = TableState::default().with_selected(Some(app.journal.sel));
+    f.render_stateful_widget(table, inner, &mut state);
+}
+
+fn centered(area: Rect, width_pct: u16, height: u16) -> Rect {
+    let w = (area.width * width_pct / 100).max(20).min(area.width);
+    let h = height.min(area.height.saturating_sub(1)).max(3);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
+    match modal {
+        Modal::Confirm { title, lines, .. } => {
+            let h = (lines.len() as u16 + 3).clamp(5, area.height);
+            let rect = centered(area, 72, h);
+            f.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(WARN))
+                .title(Span::styled(
+                    format!(" {title} "),
+                    Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                ));
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let body: Vec<Line> = lines.iter().cloned().map(Line::raw).collect();
+            f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
+        }
+        Modal::Input { title, value, .. } => {
+            let rect = centered(area, 70, 5);
+            f.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(format!(" {title} "), Style::default().fg(ACCENT)));
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("> ", Style::default().fg(ACCENT)),
+                    Span::raw(value.clone()),
+                    Span::styled("▏", Style::default().fg(ACCENT)),
+                ]),
+                Line::from(Span::styled(
+                    "Enter 确定 · Esc 取消",
+                    Style::default().fg(DIM),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::Devices => {
+            let h = (app.devices.len() as u16 + 4).clamp(6, area.height);
+            let rect = centered(area, 60, h);
+            f.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" 选择设备 ", Style::default().fg(ACCENT)));
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let parts = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(inner);
+            if app.devices.is_empty() {
+                f.render_widget(
+                    Paragraph::new("没有设备。插 USB、开 USB 调试，按 r 重新扫描。")
+                        .style(Style::default().fg(WARN)),
+                    parts[0],
+                );
+            } else {
+                let items: Vec<ListItem> = app
+                    .devices
+                    .iter()
+                    .map(|d| {
+                        let mut line = vec![Span::raw(d.label())];
+                        if app.serial.as_deref() == Some(d.serial.as_str()) {
+                            line.push(Span::styled("  ← 当前", Style::default().fg(OK)));
+                        }
+                        ListItem::new(Line::from(line))
+                    })
+                    .collect();
+                let list = List::new(items).highlight_style(
+                    Style::default()
+                        .bg(SEL_BG)
+                        .fg(SEL_FG)
+                        .add_modifier(Modifier::BOLD),
+                );
+                let mut state = ListState::default().with_selected(Some(app.device_sel));
+                f.render_stateful_widget(list, parts[0], &mut state);
+            }
+            f.render_widget(
+                Paragraph::new("↑↓ 选 · Enter 确认 · r 重新扫描 · Esc 关闭")
+                    .style(Style::default().fg(DIM)),
+                parts[1],
+            );
+        }
+        Modal::Actions { pkg, note, system, status, sel, .. } => {
+            let items = app.action_menu(*status, *system);
+            let h = (items.len() as u16 + 6).clamp(8, area.height);
+            let rect = centered(area, 64, h);
+            f.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(
+                    format!(" 操作：{pkg} "),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let parts =
+                Layout::vertical([Constraint::Length(2), Constraint::Min(2), Constraint::Length(1)])
+                    .split(inner);
+            let meta = vec![
+                Line::raw(format!(
+                    "{} · {}{}",
+                    if *system { "系统应用" } else { "用户应用" },
+                    status_label(*status),
+                    if note.is_empty() { String::new() } else { format!(" · {note}") }
+                )),
+                Line::raw(""),
+            ];
+            f.render_widget(Paragraph::new(meta).style(Style::default().fg(DIM)), parts[0]);
+            let list_items: Vec<ListItem> = items
+                .iter()
+                .map(|a| {
+                    let color = if a.destructive() { WARN } else { Color::Gray };
+                    ListItem::new(Line::styled(a.label(), Style::default().fg(color)))
+                })
+                .collect();
+            let list = List::new(list_items).highlight_style(
+                Style::default()
+                    .bg(SEL_BG)
+                    .fg(SEL_FG)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let mut state = ListState::default().with_selected(Some(*sel));
+            f.render_stateful_widget(list, parts[1], &mut state);
+            f.render_widget(
+                Paragraph::new("↑↓ 选 · Enter 执行 · Esc 关闭").style(Style::default().fg(DIM)),
+                parts[2],
+            );
+        }
+        Modal::Google { sel } => {
+            let rect = centered(area, 56, 9);
+            f.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" Google 套件批量管理 ", Style::default().fg(ACCENT)));
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let parts = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(inner);
+            let items = vec![
+                ListItem::new("停用全部已启用的 Google 套件"),
+                ListItem::new("启用全部已停用的 Google 套件"),
+            ];
+            let list = List::new(items).highlight_style(
+                Style::default()
+                    .bg(SEL_BG)
+                    .fg(SEL_FG)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let mut state = ListState::default().with_selected(Some(*sel));
+            f.render_stateful_widget(list, parts[0], &mut state);
+            f.render_widget(
+                Paragraph::new("↑↓ 选 · Enter 确认 · Esc 关闭").style(Style::default().fg(DIM)),
+                parts[1],
+            );
+        }
+        Modal::Detail { title, lines, .. } => {
+            let h = (lines.len() as u16 + 3).clamp(6, area.height);
+            let rect = centered(area, 82, h);
+            f.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(
+                    format!(" {title} "),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let body: Vec<Line> = lines.iter().cloned().map(Line::raw).collect();
+            f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
+        }
+        Modal::Help => {
+            let rect = centered(area, 84, 40);
+            f.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" 快捷键 ", Style::default().fg(ACCENT)));
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let text = vec![
+                Line::styled("全局", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Line::raw("  1~5 或 Tab        切换页面        ? 帮助    q 退出"),
+                Line::raw("  D                 重新扫描设备"),
+                Line::raw("  F5                重启 adb（kill-server → start-server）并重连"),
+                Line::raw(""),
+                Line::styled("流程", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Line::raw("  Enter             执行选中步骤（改手机前会确认）"),
+                Line::raw("  F                 从选中步骤起连续跑完（一次确认）"),
+                Line::raw("  p                 指定 chan-off 用的 channels.tsv"),
+                Line::raw("  PgUp/PgDn/Home/End 翻输出        s 重读设备状态"),
+                Line::raw(""),
+                Line::styled("前台（正在用的应用）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Line::raw("  d 停用（系统应用优先用这个） · u 卸载（用户应用）"),
+                Line::raw("  o 或 Enter 完整操作菜单（软件信息即详情） · r 重读前台"),
+                Line::raw("  自动轮询最近 30 个前台包，可回看后再操作"),
+                Line::raw(""),
+                Line::styled("包筛选（只处理表单里的包）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Line::raw("  Space 勾选 · a 选中可见的启用包 · n 清空"),
+                Line::raw("  f 换筛选 · d 停用选中 · e 启用选中 · r 刷新"),
+                Line::raw("  o 或 Enter 单包操作 · G Google 套件批量管理"),
+                Line::raw("  l 载入另一个表单文件"),
+                Line::raw(""),
+                Line::styled("记录", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Line::raw("  Space 勾选记录 · a 勾选全部可回滚 · r 回滚"),
+                Line::raw("  M 导出 Markdown 回执（含步骤/操作/包名/结果）"),
+                Line::raw("  g 显示记录文件路径 · R 重新加载"),
+                Line::raw(""),
+                Line::styled(
+                    "发现（表单外的包，扫全机）",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Line::raw("  / 搜索包名 · x 显示全部表外包 · r 重新扫描"),
+                Line::raw("  i 加入表单并勾选 · o 操作 · d 停用 · e 启用 · Enter 详情"),
+                Line::raw("  停用/启用前会先写入用户表单，再记 journal"),
+                Line::raw(""),
+                Line::styled(
+                    "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚。",
+                    Style::default().fg(WARN),
+                ),
+            ];
+            f.render_widget(Paragraph::new(text), inner);
+        }
+    }
+}

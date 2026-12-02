@@ -1,0 +1,23 @@
+# 表单：只处理这里列出的包，顺序即界面顺序。
+# 一行一个包名；# 开头是注释；包名后面可以随意跟说明文字。
+# 用 --form <文件> 或界面里按 l 换成别的清单。
+
+com.mobiletools.systemhelper   通用 ODM 工具包
+com.oppo.ctautoregist          OPPO 自动注册
+com.coloros.regservice          ColorOS 注册服务
+com.xiaomi.registration        小米注册
+com.miui.dmregservice          小米设备注册
+com.miui.analytics             小米统计/分析
+com.vivo.devicereg             vivo 设备注册
+com.huawei.android.UEInfoCheck 华为 UE 信息检查
+com.huawei.android.AutoRegSms  华为自动注册短信
+com.huawei.regservice          华为注册服务
+com.hihonor.android.UEInfoCheck 荣耀 UE 信息检查
+com.hihonor.android.AutoRegSms  荣耀自动注册短信
+com.hihonor.regservice         荣耀注册服务
+com.meizu.regservice           魅族注册服务
+cn.nubia.register              努比亚注册
+com.cmcc.dcservice             中国移动数据业务
+com.oplus.olc                  OPPO 线上服务
+com.oplus.statistics.rom       OPPO ROM 统计/遥测
+com.motorola.regservice        摩托罗拉设备注册（PRL）
