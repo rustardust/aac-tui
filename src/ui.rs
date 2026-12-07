@@ -196,7 +196,7 @@ fn draw_steps(f: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Indexed(240)))
         .title(Span::styled(
-            format!(" 步骤 · {} ", app.repo.display()),
+            format!(" 步骤 · {} ", app.engine_label()),
             Style::default().fg(ACCENT),
         ));
     let inner = block.inner(area);

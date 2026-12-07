@@ -143,6 +143,7 @@ pub fn spawn_stream(
     program: &str,
     args: Vec<String>,
     cwd: Option<PathBuf>,
+    envs: Vec<(String, String)>,
     tx: Sender<Msg>,
 ) -> Result<Running, String> {
     let mut cmd = Command::new(program);
@@ -150,6 +151,9 @@ pub fn spawn_stream(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in &envs {
+        cmd.env(key, value);
+    }
     if let Some(dir) = &cwd {
         cmd.current_dir(dir);
     }

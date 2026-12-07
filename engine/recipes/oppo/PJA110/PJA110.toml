@@ -1,0 +1,59 @@
+# 一加 Ace 2 Pro（PJA110，ColorOS 14.0.0.812 / Android 14）的页面树（catalog，#1264）。
+# 路径来自 2026-10-25 实测：仅覆盖下拉搜索、商店、浏览器；本机联网后验证 9 项，失败会回读并返回非零。
+# 四段都是线性数据：下拉搜索是 home / 下滑手势 / back 三步，手势按屏宽屏高的比例写在数据里。
+model = "PJA110"
+models = ["PJA110"]
+build = "PJA110_14.0.0.812"
+tail = "tail"
+
+# 家族库按这些常量选走法（沿用 #1245），缺省档见 recipe_lib/。这一版两档都不是缺省档：
+# 关开关走 basic（标题在开关行外），设置页走 launch（切「我的」后首下点击会被动画吞掉，沿用 #286）。
+[const]
+CLOSE_NAMED_STYLE = "basic"
+APP_SETTINGS_STYLE = "launch"
+START_ACTIVITIES = { "com.heytap.browser" = "com.android.browser.BrowserActivity" }
+
+[[segment]]
+name = "下拉搜索"
+ops = [
+  # 两条按键保持 raw shell：`press` op 走 u2 的 jsonrpc.pressKey，与录脚本时的 `input keyevent`
+  # 不是同一条下发通道，换过去就不是纯重构了（#1478）。
+  { kind = "shell", command = "input keyevent HOME" },
+  { kind = "sleep", seconds = 0.6 },
+  { kind = "gesture", start = [0.5, 0.3], end = [0.5, 0.7], ms = 300 },
+  { kind = "sleep", seconds = 1 },
+  { kind = "shell", command = "input keyevent BACK" },
+  { kind = "sleep", seconds = 0.4 },
+  { kind = "if_focus", match = "starts", text = "com.heytap.quicksearchbox/", ops = [
+    { kind = "lib", name = "tap", args = ["设置"] },
+    { kind = "lib", name = "tap", args = ["账号与隐私"] },
+    { kind = "lib", name = "tap", args = ["隐私"] },
+    { kind = "lib", name = "close_named", args = [["个性化推荐"], "下拉搜索·隐私"] },
+  ], else_ops = [{ kind = "fail", text = "未进入下拉搜索" }] },
+]
+
+[[segment]]
+name = "软件商店"
+ops = [
+  { kind = "lib", name = "app_settings", args = ["com.heytap.market", "com.heytap.market.mine.ui.SettingActivity"] },
+  { kind = "lib", name = "tap", args = ["隐私"] },
+  { kind = "lib", name = "tap", args = ["个性化推荐"] },
+  { kind = "lib", name = "close_named", args = [["个性化推荐"], "商店·个性化推荐"] },
+]
+
+[[segment]]
+name = "商店推广位"
+ops = [
+  { kind = "if_focus", match = "equals", text = "com.heytap.market/com.heytap.market.mine.PersonalRecommendActivity", ops = [{ kind = "back", n = 2 }] },
+  { kind = "lib", name = "app_settings", args = ["com.heytap.market", "com.heytap.market.mine.ui.SettingActivity"] },
+  { kind = "lib", name = "tap", args = ["服务管理"] },
+  { kind = "lib", name = "close_named", args = [["首页：悬浮活动图标", "首页：活动弹窗", "首页：顶部轮播卡片", "底部活动专区", "游戏详情页：游戏活动卡片", "软件专区：福利"], "商店·推广位"], kwargs = { max_screens = 6 } },
+]
+
+[[segment]]
+name = "浏览器"
+ops = [
+  { kind = "lib", name = "app_settings", args = ["com.heytap.browser", "com.heytap.browser.settings.component.BrowserPreferencesPage"] },
+  { kind = "lib", name = "tap", args = ["隐私"] },
+  { kind = "lib", name = "close_named", args = [["个性化推荐"], "浏览器·隐私"] },
+]

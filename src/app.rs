@@ -14,6 +14,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::adb::{self, Device};
+use crate::bundle;
 use crate::engine::{self, BulkAction, JobKind, Msg, PkgAction, Running};
 use crate::form::{self, FormEntry};
 use crate::journal::{self, Entry};
@@ -321,7 +322,8 @@ pub struct BulkState {
 }
 
 pub struct App {
-    pub repo: PathBuf,
+    pub engine_dir: PathBuf,
+    pub backups_dir: PathBuf,
     pub python: String,
     pub adb_bin: String,
     pub journal_path: PathBuf,
@@ -352,7 +354,8 @@ pub struct App {
 
 impl App {
     fn new(
-        repo: PathBuf,
+        engine_dir: PathBuf,
+        backups_dir: PathBuf,
         python: String,
         adb_bin: String,
         journal_path: PathBuf,
@@ -373,7 +376,8 @@ impl App {
             .collect();
 
         let mut app = App {
-            repo,
+            engine_dir,
+            backups_dir,
             python,
             adb_bin,
             journal_path,
@@ -422,7 +426,8 @@ impl App {
             tick: 0,
         };
 
-        app.log(format!("仓库：{}", app.repo.display()));
+        app.log(format!("引擎：{}", app.engine_dir.display()));
+        app.log(format!("备份：{}", app.backups_dir.display()));
         app.log(format!("Python：{}", app.python));
         app.log(format!("表单：{}", app.form_source));
         app.log(format!(
@@ -478,7 +483,7 @@ impl App {
         for item in &mut self.pkgs.items {
             item.status = PkgStatus::Unknown;
         }
-        self.flow.chan_path = detect_channels(&self.repo);
+        self.flow.chan_path = detect_channels(&self.backups_dir);
         self.modal = None;
         self.reload_journal();
         self.discover.items.clear();
@@ -518,7 +523,8 @@ impl App {
             JobKind::Status,
             &self.python,
             args,
-            Some(self.repo.clone()),
+            Some(self.engine_dir.clone()),
+            self.engine_envs(),
             self.tx.clone(),
         ) {
             Ok(run) => {
@@ -539,6 +545,41 @@ impl App {
 
     fn busy(&self) -> bool {
         self.running.is_some() || self.bulk.is_some()
+    }
+
+    /// 步骤页标题里显示的引擎名：内置的解包目录名字太长，换成固定说法。
+    pub fn engine_label(&self) -> String {
+        let name = self
+            .engine_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let embedded = name.starts_with("engine-")
+            && self
+                .engine_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n == "aac-tui")
+                .unwrap_or(false);
+        if embedded {
+            "内置引擎".to_string()
+        } else {
+            name
+        }
+    }
+
+    /// 引擎子进程要用的目录：备份和失败现场都放在 aac-tui 自己的状态目录里。
+    fn engine_envs(&self) -> Vec<(String, String)> {
+        vec![
+            ("AAC_BACKUPS".to_string(), self.backups_dir.display().to_string()),
+            (
+                "AAC_CAPTURES".to_string(),
+                bundle::captures_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            ),
+            ("PYTHONUTF8".to_string(), "1".to_string()),
+        ]
     }
 
     fn on_msg(&mut self, msg: Msg) {
@@ -569,7 +610,7 @@ impl App {
                             self.log(format!("—— 完成：{title}"));
                             self.status = format!("{title} 完成");
                             if self.flow.chan_path.trim().is_empty() {
-                                let detected = detect_channels(&self.repo);
+                                let detected = detect_channels(&self.backups_dir);
                                 if !detected.is_empty() {
                                     self.flow.chan_path = detected.clone();
                                     self.log(format!("—— 发现 channels.tsv：{detected}"));
@@ -2015,7 +2056,8 @@ impl App {
             JobKind::Flow(idx),
             &self.python,
             cmd,
-            Some(self.repo.clone()),
+            Some(self.engine_dir.clone()),
+            self.engine_envs(),
             self.tx.clone(),
         ) {
             Ok(run) => {
@@ -2316,8 +2358,8 @@ fn build_steps() -> Vec<FlowStep> {
     ]
 }
 
-fn detect_channels(repo: &Path) -> String {
-    let root = repo.join("backups");
+fn detect_channels(backups: &Path) -> String {
+    let root = backups;
     let mut best: Option<(SystemTime, PathBuf)> = None;
     let Ok(rd) = std::fs::read_dir(&root) else {
         return String::new();
@@ -2337,44 +2379,78 @@ fn detect_channels(repo: &Path) -> String {
     best.map(|(_, p)| p.display().to_string()).unwrap_or_default()
 }
 
-fn resolve_repo(arg: Option<String>) -> Result<PathBuf, String> {
-    let candidate = arg
-        .map(PathBuf::from)
-        .or_else(|| env::var("AAC_REPO").ok().map(PathBuf::from))
-        .or_else(|| {
-            env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/share/android-ad-cleaner"))
-        })
-        .ok_or("找不到 HOME，用 --repo 指定 android-ad-cleaner 源码目录")?;
-    if candidate.join("tool/run.py").is_file() {
-        Ok(candidate)
-    } else {
-        Err(format!(
-            "{} 里没有 tool/run.py；用 --repo 指定 android-ad-cleaner 源码目录",
+fn resolve_engine(arg: Option<String>) -> Result<PathBuf, String> {
+    if let Some(path) = arg.or_else(|| env::var("AAC_ENGINE").ok()) {
+        let candidate = PathBuf::from(path);
+        if candidate.join("tool/run.py").is_file() {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "{} 里没有 tool/run.py；--engine 要指向含 tool/run.py 的引擎目录",
             candidate.display()
-        ))
+        ));
     }
+    // 内置引擎：编译期打进二进制，首次运行释放到 ~/.local/share/aac-tui/engine-<摘要>/
+    bundle::ensure_engine()
 }
 
-fn resolve_python(arg: Option<String>, repo: &Path) -> String {
-    arg.or_else(|| env::var("AAC_PYTHON").ok())
-        .unwrap_or_else(|| {
-            let venv = repo.join(".venv-gui/bin/python");
-            if venv.is_file() {
-                venv.display().to_string()
-            } else {
-                "python3".to_string()
-            }
-        })
+/// 引擎的首选解释器：显式指定 > 内置 venv > python3。
+fn resolve_python(arg: Option<String>) -> String {
+    if let Some(python) = arg.or_else(|| env::var("AAC_PYTHON").ok()) {
+        return python;
+    }
+    if let Ok(venv) = bundle::data_dir() {
+        let python = venv.join("venv/bin/python");
+        if python.is_file() {
+            return python.display().to_string();
+        }
+    }
+    "python3".to_string()
+}
+
+/// `--setup`：在数据目录建 venv 并安装引擎需要的 Python 依赖。
+fn setup(arg_python: Option<String>) -> Result<(), String> {
+    let engine = bundle::ensure_engine()?;
+    let base = bundle::data_dir()?.join("venv");
+    let python = base.join("bin/python");
+    if !python.is_file() {
+        println!("创建虚拟环境：{}", base.display());
+        let status = std::process::Command::new(
+            arg_python.unwrap_or_else(|| "python3".to_string()),
+        )
+        .arg("-m")
+        .arg("venv")
+        .arg(&base)
+        .status()
+        .map_err(|e| format!("无法启动 python3 -m venv：{e}"))?;
+        if !status.success() {
+            return Err("创建虚拟环境失败（需要 python3-venv）".to_string());
+        }
+    }
+    let req = engine.join("requirements.txt");
+    println!("安装依赖：{}", req.display());
+    let status = std::process::Command::new(&python)
+        .arg("-m")
+        .arg("pip")
+        .arg("install")
+        .arg("--disable-pip-version-check")
+        .arg("-r")
+        .arg(&req)
+        .status()
+        .map_err(|e| format!("无法启动 pip：{e}"))?;
+    if !status.success() {
+        return Err("依赖安装失败；网络不通时可先开代理再重试".to_string());
+    }
+    println!("完成：{}", python.display());
+    Ok(())
 }
 
 fn journal_path(arg: Option<String>) -> PathBuf {
     arg.map(PathBuf::from)
         .or_else(|| env::var("AAC_JOURNAL").ok().map(PathBuf::from))
         .unwrap_or_else(|| {
-            env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".local/state/aac-tui/journal.jsonl"))
+            bundle::state_dir()
+                .map(|d| d.join("journal.jsonl"))
                 .unwrap_or_else(|_| PathBuf::from("journal.jsonl"))
         })
 }
@@ -2384,11 +2460,14 @@ fn print_help() {
         "aac-tui —— 跑「肉呆去广告」流程 + 按表单筛选/停用包 + 可回滚记录
 
 用法：
-  aac-tui [--repo <android-ad-cleaner 源码目录>] [--form <表单文件>]
+  aac-tui [--engine <引擎目录>] [--form <表单文件>]
           [--python <解释器>] [--adb <adb 路径>] [--journal <记录文件>]
+  aac-tui --setup        创建内置 venv 并安装 uiautomator2（首次使用跑一次）
 
-  默认仓库：$AAC_REPO 或 ~/.local/share/android-ad-cleaner
+  引擎：默认用编译期内嵌的 android-ad-cleaner（首次运行解包到
+        ~/.local/share/aac-tui/engine-<摘要>/），$AAC_ENGINE 或 --engine 可覆盖
   默认表单：内置跨品牌清单 + ~/.config/aac-tui/forms/*.txt（运行时合并，改完不用重编译）
+  备份/现场：~/.local/state/aac-tui/{{backups,captures}}
   默认记录：~/.local/state/aac-tui/journal.jsonl
 
 界面：1 流程 · 2 前台 · 3 包筛选 · 4 发现 · 5 记录，Tab 切换，? 看快捷键。
@@ -2399,17 +2478,19 @@ fn print_help() {
 pub fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
-    let (mut repo_arg, mut py_arg, mut adb_arg, mut journal_arg, mut form_arg) =
+    let (mut engine_arg, mut py_arg, mut adb_arg, mut journal_arg, mut form_arg) =
         (None, None, None, None, None);
+    let mut setup_mode = false;
     while i < args.len() {
         let need = |i: usize| -> Result<String, String> {
             args.get(i + 1).cloned().ok_or_else(|| format!("{} 需要参数", args[i]))
         };
         match args[i].as_str() {
-            "--repo" => {
-                repo_arg = Some(need(i)?);
+            "--engine" | "--repo" => {
+                engine_arg = Some(need(i)?);
                 i += 1;
             }
+            "--setup" => setup_mode = true,
             "--python" => {
                 py_arg = Some(need(i)?);
                 i += 1;
@@ -2435,8 +2516,13 @@ pub fn run() -> Result<(), String> {
         i += 1;
     }
 
-    let repo = resolve_repo(repo_arg)?;
-    let python = resolve_python(py_arg, &repo);
+    if setup_mode {
+        return setup(py_arg);
+    }
+
+    let engine_dir = resolve_engine(engine_arg)?;
+    let backups_dir = bundle::backups_dir()?;
+    let python = resolve_python(py_arg);
     let adb_bin = adb_arg
         .or_else(|| env::var("AAC_ADB").ok())
         .unwrap_or_else(|| "adb".to_string());
@@ -2476,7 +2562,8 @@ pub fn run() -> Result<(), String> {
     terminal.clear().map_err(|e| e.to_string())?;
 
     let mut app = App::new(
-        repo,
+        engine_dir,
+        backups_dir,
         python,
         adb_bin,
         journal_path,

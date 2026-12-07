@@ -1,5 +1,6 @@
 mod adb;
 mod app;
+mod bundle;
 mod engine;
 mod form;
 mod journal;
