@@ -2573,6 +2573,7 @@ fn print_help() {
   aac-tui [--engine <引擎目录>] [--form <表单文件>]
           [--python <解释器>] [--adb <adb 路径>] [--journal <记录文件>]
   aac-tui --setup        创建内置 venv 并安装 uiautomator2（首次使用跑一次）
+  aac-tui --version      版本号与内嵌引擎摘要
 
   引擎：默认用编译期内嵌的 android-ad-cleaner（首次运行解包到
         ~/.local/share/aac-tui/engine-<摘要>/），$AAC_ENGINE 或 --engine 可覆盖
@@ -2619,6 +2620,10 @@ pub fn run() -> Result<(), String> {
             }
             "-h" | "--help" => {
                 print_help();
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("aac-tui {}（引擎 {}）", env!("CARGO_PKG_VERSION"), crate::bundle::ENGINE_HASH);
                 return Ok(());
             }
             other => return Err(format!("不认识的参数：{other}（--help 看用法）")),
