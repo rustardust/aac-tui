@@ -9,7 +9,12 @@ STATE="${XDG_STATE_HOME:-$HOME/.local/state}/aac-tui"
 cargo build --release
 install -Dm755 target/release/aac-tui "$HOME/.local/bin/aac-tui"
 
+APPS="$HOME/.local/share/applications"
+install -Dm644 packaging/aac-tui.desktop "$APPS/aac-tui.desktop"
+command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" >/dev/null 2>&1
+
 echo "已安装：$HOME/.local/bin/aac-tui"
+echo "菜单项：$APPS/aac-tui.desktop"
 echo "项目目录：$(pwd)"
 echo "数据目录：$DATA"
 echo "记录目录：$STATE"

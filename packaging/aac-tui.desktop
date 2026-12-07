@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=AAC TUI
+Name[zh_CN]=肉呆去广告（TUI）
+GenericName=Android Ad Cleaner
+GenericName[zh_CN]=安卓去广告
+Comment=跑 android-ad-cleaner 流程、按表单筛选/停用包、记录可回滚
+Comment[zh_CN]=跑 android-ad-cleaner 流程、按表单筛选/停用包、记录可回滚
+Exec=foot -e aac-tui
+TryExec=aac-tui
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
+Keywords=android;adb;debloat;aac;广告;
+StartupNotify=false
