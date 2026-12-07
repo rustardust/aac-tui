@@ -37,10 +37,14 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 - 记录：`$XDG_STATE_HOME/aac-tui/journal.jsonl`
 
 环境变量：`AAC_ENGINE`（引擎目录）、`AAC_PYTHON`、`AAC_ADB`、`AAC_JOURNAL`；
-`--repo` 是 `--engine` 的别名。
+`--repo` 是 `--engine` 的别名。`AAC_STEP_TIMEOUT` 是单步硬上限（秒，默认 2700 = 45 分钟，
+0 关闭）；单次 adb 调用超过 120 秒会被终止。
 
 界面：`1` 流程 · `2` 前台 · `3` 包筛选 · `4` 发现 · `5` 记录，`Tab` 切换，`?` 看快捷键，
-`F5` 重启 adb，记录页 `M` 导出 Markdown 回执。
+`F5` 重启 adb，`Esc` 中止当前步骤 / 停止批量，记录页 `M` 导出 Markdown 回执。
+
+引擎子进程只拿到本程序显式设置的环境变量（`AAC_BACKUPS`、`AAC_CAPTURES` 等），
+shell 里残留的 `AAC_*`（例如开发用的 `AAC_HOST`）不会透传进去。
 
 ## 目录
 

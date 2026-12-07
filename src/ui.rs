@@ -110,14 +110,14 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     };
     let hint = match app.tab {
         Tab::Flow => {
-            "Enter 执行 · F 连跑 · p 清单 · PgUp/PgDn 日志 · F5 刷新 adb · q 退出"
+            "Enter 执行 · F 连跑 · Esc 中止 · p 清单 · PgUp/PgDn 日志 · F5 刷新 adb · q 退出"
         }
         Tab::Foreground => "d 停用 · u 卸载 · o/Enter 菜单 · r 重读 · F5 刷新 adb",
         Tab::Packages => {
-            "Space 选 · o 操作 · G Google · f 筛选 · d 停用 · e 启用 · l 表单 · F5 刷新"
+            "Space 选 · o 操作 · d 停用 · e 启用 · f 筛选 · Esc 停止批量 · l 表单 · F5 刷新"
         }
         Tab::Journal => "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · R 重载 · ? 帮助",
-        Tab::Discover => "o 操作 · i 加入表单 · d/e · Enter 详情 · / 搜索 · x 全部 · r 重扫",
+        Tab::Discover => "o 操作 · i 加入表单 · d/e · Enter 详情 · / 搜索 · Esc 停止 · r 重扫",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
@@ -839,10 +839,12 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::styled("全局", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  1~5 或 Tab        切换页面        ? 帮助    q 退出"),
                 Line::raw("  D                 重新扫描设备"),
+                Line::raw("  Esc               中止当前步骤 / 停止批量（手机上的改动不回滚）"),
                 Line::raw("  F5                重启 adb（kill-server → start-server）并重连"),
                 Line::raw(""),
                 Line::styled("流程", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  Enter             执行选中步骤（改手机前会确认）"),
+                Line::raw("  单步超时          默认 45 分钟，AAC_STEP_TIMEOUT=秒 可改，0 关闭"),
                 Line::raw("  F                 从选中步骤起连续跑完（一次确认）"),
                 Line::raw("  p                 指定 chan-off 用的 channels.tsv"),
                 Line::raw("  PgUp/PgDn/Home/End 翻输出        s 重读设备状态"),

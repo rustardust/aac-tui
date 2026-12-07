@@ -345,6 +345,8 @@ pub struct App {
     pub modal: Option<Modal>,
     pub running: Option<Running>,
     active_kind: Option<JobKind>,
+    /// 当前步骤被用户按 Esc 或超时终止时记下原因，等子进程真正退出后一并回显。
+    flow_stopped: Option<String>,
     auto_run: bool,
     pub bulk: Option<BulkState>,
     bulk_cancel: Arc<AtomicBool>,
@@ -425,6 +427,7 @@ impl App {
             auto_run: false,
             bulk: None,
             bulk_cancel: Arc::new(AtomicBool::new(false)),
+            flow_stopped: None,
             foreground: None,
             fg_pending: false,
             quit: false,
@@ -614,7 +617,15 @@ impl App {
                             .get(idx)
                             .map(|s| s.title)
                             .unwrap_or("?");
-                        if code == 0 {
+                        if let Some(reason) = self.flow_stopped.take() {
+                            let reason = if reason.contains("中止") {
+                                reason
+                            } else {
+                                format!("{title} {reason}")
+                            };
+                            self.log(format!("—— {reason}"));
+                            self.status = reason;
+                        } else if code == 0 {
                             self.log(format!("—— 完成：{title}"));
                             self.status = format!("{title} 完成");
                             if self.flow.chan_path.trim().is_empty() {
@@ -958,6 +969,9 @@ impl App {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::F(5) => self.restart_adb(),
+            KeyCode::Esc => {
+                self.stop_current("已中止当前任务（手机上的改动不会自动回滚）")
+            }
             KeyCode::Char('D') => {
                 self.refresh_devices();
                 self.modal = Some(Modal::Devices);
@@ -969,6 +983,23 @@ impl App {
                 Tab::Journal => self.journal_key(key.code),
                 Tab::Discover => self.discover_key(key.code),
             },
+        }
+    }
+
+    /// Esc / 退出时停掉正在跑的东西：先杀子进程，批量则置取消标志。
+    fn stop_current(&mut self, reason: &str) {
+        if let Some(running) = &self.running {
+            running.kill();
+            if matches!(self.active_kind, Some(JobKind::Flow(_))) {
+                self.flow_stopped = Some(reason.to_string());
+            } else {
+                self.log(format!("—— {reason}"));
+            }
+            self.status = reason.to_string();
+        } else if self.bulk.is_some() {
+            self.bulk_cancel.store(true, Ordering::Relaxed);
+            self.status = "已请求停止批量操作（当前这一条会先跑完）".to_string();
+            self.log("—— 已请求停止批量操作");
         }
     }
 
@@ -2072,6 +2103,7 @@ impl App {
             self.tx.clone(),
         ) {
             Ok(run) => {
+                self.flow_stopped = None;
                 self.running = Some(run);
                 self.active_kind = Some(JobKind::Flow(idx));
                 if let Some(s) = self.flow.steps.get_mut(idx) {
@@ -2322,6 +2354,26 @@ impl App {
             while let Ok(msg) = self.rx.try_recv() {
                 self.on_msg(msg);
             }
+            if self.flow_stopped.is_none() {
+                if let Some(running) = &self.running {
+                    let limit = step_timeout().as_secs();
+                    if running.elapsed() >= limit {
+                        running.kill();
+                        let span = if limit >= 60 && limit % 60 == 0 {
+                            format!("{} 分钟", limit / 60)
+                        } else {
+                            format!("{limit} 秒")
+                        };
+                        let reason = format!("超过 {span} 没有结束，已终止");
+                        self.status = reason.clone();
+                        if matches!(self.active_kind, Some(JobKind::Flow(_))) {
+                            self.flow_stopped = Some(reason);
+                        } else {
+                            self.log(format!("—— {reason}"));
+                        }
+                    }
+                }
+            }
             if self.tick % 16 == 0 && !self.fg_pending && !self.busy() {
                 if let Some(serial) = self.serial.clone() {
                     self.fg_pending = true;
@@ -2372,6 +2424,16 @@ fn build_steps() -> Vec<FlowStep> {
         s("收尾 finish", &["finish"], true),
         s("关闭开发者模式 dev-off", &["dev-off", "--yes"], true),
     ]
+}
+
+/// 单个步骤的硬上限，可用 AAC_STEP_TIMEOUT（秒）覆盖，0 表示不设限。
+fn step_timeout() -> Duration {
+    std::env::var("AAC_STEP_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .filter(|d| !d.is_zero())
+        .unwrap_or(Duration::from_secs(45 * 60))
 }
 
 fn detect_channels(backups: &Path, model: Option<&str>) -> String {

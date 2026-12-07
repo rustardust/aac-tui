@@ -1,5 +1,11 @@
 use std::collections::HashSet;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// 单次 adb 调用的上限：手机睡死、adb server 卡住时不让界面无限等下去。
+const ADB_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 pub struct Device {
@@ -65,14 +71,7 @@ impl PkgState {
 }
 
 pub fn list_devices(adb: &str) -> Result<Vec<Device>, String> {
-    let out = Command::new(adb)
-        .args(["devices", "-l"])
-        .output()
-        .map_err(|e| format!("无法运行 adb（{adb}）：{e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = run(adb, &["devices", "-l"])?;
     let mut devices = Vec::new();
     for line in text.lines().skip(1) {
         let line = line.trim();
@@ -96,17 +95,85 @@ pub fn list_devices(adb: &str) -> Result<Vec<Device>, String> {
 }
 
 fn run(adb: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(adb)
-        .args(args)
-        .output()
-        .map_err(|e| format!("无法运行 adb：{e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut cmd = Command::new(adb);
+    cmd.args(args);
+    let (ok, stdout, stderr) = output_with_timeout(&mut cmd, "adb", ADB_TIMEOUT)?;
+    if !ok {
+        let err = stderr.trim().to_string();
         let msg = if err.is_empty() { stdout.trim().to_string() } else { err };
-        return Err(if msg.is_empty() { format!("adb 退出码 {}", out.status) } else { msg });
+        return Err(if msg.is_empty() {
+            format!("adb {} 失败", args.join(" "))
+        } else {
+            msg
+        });
     }
     Ok(stdout)
+}
+
+/// 带超时的 `Command::output()`：stdout/stderr 各开一个线程读，
+/// 免得手机吐大段输出时把管道写满、进程和我们互相等。
+fn output_with_timeout(
+    cmd: &mut Command,
+    what: &str,
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("无法运行 {what}：{e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("拿不到 {what} 的输出管道"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("拿不到 {what} 的错误管道"))?;
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::BufReader::new(stdout).read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::BufReader::new(stderr).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err(format!("等待 {what} 结束失败：{e}")),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{what} 超过 {} 秒没有响应，已终止（手机可能睡死或 adb server 卡住）",
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(40));
+    };
+
+    let stdout = join_timeout(out_thread).unwrap_or_default();
+    let stderr = join_timeout(err_thread).unwrap_or_default();
+    Ok((
+        status.success(),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
+/// 子进程退出后等读取线程收尾，但绝不无限等（adb server 可能把管道留给守护进程）。
+fn join_timeout<T: Send + 'static>(handle: thread::JoinHandle<T>) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(handle.join().ok());
+    });
+    rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
 }
 
 fn shell(adb: &str, serial: &str, cmd: &str) -> Result<String, String> {
@@ -499,3 +566,39 @@ pub const NEVER: &[&str] = &[
     "com.hihonor.appmarket",
     "com.oplus.appdetail",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kills_child_that_never_exits() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        let err = output_with_timeout(&mut cmd, "假 adb", Duration::from_millis(300))
+            .expect_err("应该超时");
+        assert!(err.contains("没有响应"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn reads_large_stdout_without_deadlock() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "yes abcdefgh | head -n 20000"]);
+        let (ok, stdout, _) = output_with_timeout(&mut cmd, "假 adb", Duration::from_secs(10))
+            .expect("应该跑完");
+        assert!(ok);
+        assert_eq!(stdout.lines().count(), 20000);
+    }
+
+    #[test]
+    fn reports_nonzero_exit() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo 出错了 >&2; exit 3"]);
+        let (ok, _, stderr) = output_with_timeout(&mut cmd, "假 adb", Duration::from_secs(10))
+            .expect("进程本身能跑完");
+        assert!(!ok);
+        assert!(stderr.contains("出错了"), "{stderr}");
+    }
+}

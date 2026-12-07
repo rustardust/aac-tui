@@ -172,6 +172,12 @@ pub fn spawn_stream(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // 清掉从 shell 继承的 AAC_*（例如测试用的 AAC_HOST），只认本进程显式传入的。
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AAC_") {
+            cmd.env_remove(key);
+        }
+    }
     for (key, value) in &envs {
         cmd.env(key, value);
     }
@@ -539,4 +545,43 @@ pub fn spawn_pkg_action(
         }
         let _ = tx.send(Msg::PkgAction { pkg, action, ok, msg });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn aac_env_is_not_inherited() {
+        // 模拟用户 shell 里残留的测试开关，确认不会漏给引擎子进程。
+        std::env::set_var("AAC_HOST", "1");
+        std::env::set_var("AAC_LEFTOVER", "x");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _run = spawn_stream(
+            JobKind::Status,
+            "sh",
+            vec![
+                "-c".to_string(),
+                "echo \"host=[${AAC_HOST:-none}] leftover=[${AAC_LEFTOVER:-none}] kept=[$AAC_KEPT]\""
+                    .to_string(),
+            ],
+            None,
+            vec![("AAC_KEPT".to_string(), "yes".to_string())],
+            tx,
+        )
+        .expect("应该能启动 sh");
+        let output = loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Msg::Done { output, .. }) => break output,
+                Ok(_) => continue,
+                Err(e) => panic!("等不到子进程结束：{e}"),
+            }
+        };
+        std::env::remove_var("AAC_HOST");
+        std::env::remove_var("AAC_LEFTOVER");
+        assert!(output.contains("host=[none]"), "{output}");
+        assert!(output.contains("leftover=[none]"), "{output}");
+        assert!(output.contains("kept=[yes]"), "{output}");
+    }
 }
