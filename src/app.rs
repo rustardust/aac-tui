@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -324,6 +326,7 @@ pub struct BulkState {
 pub struct App {
     pub engine_dir: PathBuf,
     pub backups_dir: PathBuf,
+    captures_dir: PathBuf,
     pub python: String,
     pub adb_bin: String,
     pub journal_path: PathBuf,
@@ -344,6 +347,7 @@ pub struct App {
     active_kind: Option<JobKind>,
     auto_run: bool,
     pub bulk: Option<BulkState>,
+    bulk_cancel: Arc<AtomicBool>,
     pub foreground: Option<(String, String)>,
     fg_pending: bool,
     pub quit: bool,
@@ -356,6 +360,7 @@ impl App {
     fn new(
         engine_dir: PathBuf,
         backups_dir: PathBuf,
+        captures_dir: PathBuf,
         python: String,
         adb_bin: String,
         journal_path: PathBuf,
@@ -378,6 +383,7 @@ impl App {
         let mut app = App {
             engine_dir,
             backups_dir,
+            captures_dir,
             python,
             adb_bin,
             journal_path,
@@ -418,6 +424,7 @@ impl App {
             active_kind: None,
             auto_run: false,
             bulk: None,
+            bulk_cancel: Arc::new(AtomicBool::new(false)),
             foreground: None,
             fg_pending: false,
             quit: false,
@@ -483,7 +490,10 @@ impl App {
         for item in &mut self.pkgs.items {
             item.status = PkgStatus::Unknown;
         }
-        self.flow.chan_path = detect_channels(&self.backups_dir);
+        self.flow.chan_path = detect_channels(
+            &self.backups_dir,
+            self.info.as_ref().map(|i| i.model.as_str()),
+        );
         self.modal = None;
         self.reload_journal();
         self.discover.items.clear();
@@ -572,13 +582,11 @@ impl App {
     fn engine_envs(&self) -> Vec<(String, String)> {
         vec![
             ("AAC_BACKUPS".to_string(), self.backups_dir.display().to_string()),
-            (
-                "AAC_CAPTURES".to_string(),
-                bundle::captures_dir()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-            ),
+            ("AAC_CAPTURES".to_string(), self.captures_dir.display().to_string()),
             ("PYTHONUTF8".to_string(), "1".to_string()),
+            // 不写 __pycache__（否则引擎目录里会多出字节码，编译期会拒绝），也不攒缓冲。
+            ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
+            ("PYTHONUNBUFFERED".to_string(), "1".to_string()),
         ]
     }
 
@@ -610,7 +618,10 @@ impl App {
                             self.log(format!("—— 完成：{title}"));
                             self.status = format!("{title} 完成");
                             if self.flow.chan_path.trim().is_empty() {
-                                let detected = detect_channels(&self.backups_dir);
+                                let detected = detect_channels(
+                                    &self.backups_dir,
+                                    self.info.as_ref().map(|i| i.model.as_str()),
+                                );
                                 if !detected.is_empty() {
                                     self.flow.chan_path = detected.clone();
                                     self.log(format!("—— 发现 channels.tsv：{detected}"));
@@ -2177,8 +2188,10 @@ impl App {
             label.clone(),
             stage,
             self.journal_path.clone(),
+            self.bulk_cancel.clone(),
             self.tx.clone(),
         );
+        self.bulk_cancel.store(false, Ordering::Relaxed);
         self.bulk = Some(BulkState { label: label.clone(), total, done: 0, ok: 0, failed: 0 });
         self.log(format!("开始{label}：共 {total} 个包"));
         self.status = format!("{label}中… 0/{total}");
@@ -2296,6 +2309,8 @@ impl App {
                 if let Some(r) = &self.running {
                     r.kill();
                 }
+                // 批量线程自己轮询这个标志；已发出的那一条 adb 命令会跑完并写回记录。
+                self.bulk_cancel.store(true, Ordering::Relaxed);
                 self.quit = true;
             }
         }
@@ -2335,6 +2350,7 @@ impl Drop for App {
         if let Some(r) = &self.running {
             r.kill();
         }
+        self.bulk_cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -2358,13 +2374,20 @@ fn build_steps() -> Vec<FlowStep> {
     ]
 }
 
-fn detect_channels(backups: &Path) -> String {
+fn detect_channels(backups: &Path, model: Option<&str>) -> String {
     let root = backups;
     let mut best: Option<(SystemTime, PathBuf)> = None;
     let Ok(rd) = std::fs::read_dir(&root) else {
         return String::new();
     };
     for entry in rd.flatten() {
+        // 备份目录是 <model>-<时间>；知道机型时别拿别的机型的渠道清单去关渠道。
+        if let Some(model) = model {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(&format!("{model}-")) {
+                continue;
+            }
+        }
         let candidate = entry.path().join("channels.tsv");
         let Ok(meta) = std::fs::metadata(&candidate) else {
             continue;
@@ -2395,34 +2418,59 @@ fn resolve_engine(arg: Option<String>) -> Result<PathBuf, String> {
 }
 
 /// 引擎的首选解释器：显式指定 > 内置 venv > python3。
-fn resolve_python(arg: Option<String>) -> String {
-    if let Some(python) = arg.or_else(|| env::var("AAC_PYTHON").ok()) {
-        return python;
+fn resolve_python(arg: Option<String>) -> (String, Option<String>) {
+    let explicit = arg
+        .or_else(|| env::var("AAC_PYTHON").ok())
+        .filter(|p| !p.is_empty());
+    if let Some(python) = explicit {
+        return (python, None);
     }
-    if let Ok(venv) = bundle::data_dir() {
-        let python = venv.join("venv/bin/python");
+    if let Ok(data) = bundle::data_dir() {
+        let venv = data.join("venv");
+        let python = venv.join("bin/python");
         if python.is_file() {
-            return python.display().to_string();
+            return (python.display().to_string(), None);
+        }
+        if venv.exists() {
+            return (
+                "python3".to_string(),
+                Some(format!(
+                    "{} 里的解释器不可用（多半是系统升级后失效），请重跑：aac-tui --setup",
+                    venv.display()
+                )),
+            );
         }
     }
-    "python3".to_string()
+    ("python3".to_string(), None)
 }
 
 /// `--setup`：在数据目录建 venv 并安装引擎需要的 Python 依赖。
-fn setup(arg_python: Option<String>) -> Result<(), String> {
-    let engine = bundle::ensure_engine()?;
+fn setup(arg_python: Option<String>, engine_arg: Option<String>) -> Result<(), String> {
+    let engine = resolve_engine(engine_arg)?;
     let base = bundle::data_dir()?.join("venv");
     let python = base.join("bin/python");
-    if !python.is_file() {
+    let system_python = arg_python
+        .or_else(|| env::var("AAC_PYTHON").ok())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "python3".to_string());
+    let venv_ok = python.is_file()
+        && std::process::Command::new(&python)
+            .arg("-c")
+            .arg("import sys")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    if !venv_ok {
         println!("创建虚拟环境：{}", base.display());
-        let status = std::process::Command::new(
-            arg_python.unwrap_or_else(|| "python3".to_string()),
-        )
-        .arg("-m")
-        .arg("venv")
-        .arg(&base)
-        .status()
-        .map_err(|e| format!("无法启动 python3 -m venv：{e}"))?;
+        let status = std::process::Command::new(&system_python)
+            .arg("-m")
+            .arg("venv")
+            .arg("--clear")
+            .arg(&base)
+            .status()
+            .map_err(|e| format!("无法启动 {system_python} -m venv：{e}"))?;
         if !status.success() {
             return Err("创建虚拟环境失败（需要 python3-venv）".to_string());
         }
@@ -2445,14 +2493,14 @@ fn setup(arg_python: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn journal_path(arg: Option<String>) -> PathBuf {
-    arg.map(PathBuf::from)
-        .or_else(|| env::var("AAC_JOURNAL").ok().map(PathBuf::from))
-        .unwrap_or_else(|| {
-            bundle::state_dir()
-                .map(|d| d.join("journal.jsonl"))
-                .unwrap_or_else(|_| PathBuf::from("journal.jsonl"))
-        })
+fn journal_path(arg: Option<String>) -> Result<PathBuf, String> {
+    let explicit = arg
+        .or_else(|| env::var("AAC_JOURNAL").ok())
+        .filter(|p| !p.is_empty());
+    match explicit {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => Ok(bundle::state_dir()?.join("journal.jsonl")),
+    }
 }
 
 fn print_help() {
@@ -2517,16 +2565,18 @@ pub fn run() -> Result<(), String> {
     }
 
     if setup_mode {
-        return setup(py_arg);
+        return setup(py_arg, engine_arg);
     }
 
     let engine_dir = resolve_engine(engine_arg)?;
     let backups_dir = bundle::backups_dir()?;
-    let python = resolve_python(py_arg);
+    let captures_dir = bundle::captures_dir()?;
+    let (python, python_warning) = resolve_python(py_arg);
     let adb_bin = adb_arg
         .or_else(|| env::var("AAC_ADB").ok())
+        .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "adb".to_string());
-    let journal_path = journal_path(journal_arg);
+    let journal_path = journal_path(journal_arg)?;
 
     let (base, base_label) = match form_arg {
         Some(path) => {
@@ -2564,6 +2614,7 @@ pub fn run() -> Result<(), String> {
     let mut app = App::new(
         engine_dir,
         backups_dir,
+        captures_dir,
         python,
         adb_bin,
         journal_path,
@@ -2572,6 +2623,9 @@ pub fn run() -> Result<(), String> {
         tx,
         rx,
     );
+    if let Some(warning) = python_warning {
+        app.log(warning);
+    }
 
     let result = app.main_loop(&mut terminal);
 

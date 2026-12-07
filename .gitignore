@@ -1,2 +1,4 @@
 /target
 /.directory
+engine/**/__pycache__/
+engine/**/*.pyc

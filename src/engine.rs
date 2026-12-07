@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -100,6 +101,15 @@ pub enum Msg {
     Error(String),
 }
 
+fn join_timeout(handle: thread::JoinHandle<()>, wait: Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = handle.join();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(wait);
+}
+
 pub struct Running {
     pub label: String,
     child: Arc<Mutex<Child>>,
@@ -125,12 +135,23 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
     shared: Arc<Mutex<String>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-            let text = if is_err { format!("[err] {line}") } else { line };
-            if let Ok(mut buf) = shared.lock() {
-                if buf.len() < 4_000_000 {
-                    buf.push_str(&text);
-                    buf.push('\n');
+        // 不能按行读 String：adb/uiautomator 偶尔吐非 UTF-8 字节，lines() 一报错就
+        // 停止消费管道，子进程写满 64KiB 后永远阻塞，界面就卡在「运行中」。
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let raw = String::from_utf8_lossy(&buf);
+            let line = raw.trim_end_matches(['\n', '\r']);
+            let text = if is_err { format!("[err] {line}") } else { line.to_string() };
+            if let Ok(mut out) = shared.lock() {
+                if out.len() < 4_000_000 {
+                    out.push_str(&text);
+                    out.push('\n');
                 }
             }
             let _ = tx.send(Msg::Line(text));
@@ -181,8 +202,9 @@ pub fn spawn_stream(
             Err(_) => None,
         };
         if let Some(st) = status {
-            let _ = read_out.join();
-            let _ = read_err.join();
+            // 管道可能被孙进程继承而迟迟不 EOF：最多等 3 秒，别把界面锁死。
+            join_timeout(read_out, Duration::from_secs(3));
+            join_timeout(read_err, Duration::from_secs(3));
             let output = shared.lock().map(|s| s.clone()).unwrap_or_default();
             let _ = monitor_tx.send(Msg::Done {
                 kind: kind.clone(),
@@ -284,10 +306,15 @@ pub fn spawn_bulk(
     label: String,
     stage: String,
     journal_path: PathBuf,
+    cancel: Arc<AtomicBool>,
     tx: Sender<Msg>,
 ) {
     thread::spawn(move || {
         for (pkg, action) in items {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(Msg::BulkDone { label });
+                return;
+            }
             let prev = adb::pkg_state(&adb_bin, &serial, &pkg)
                 .map(|s| s.describe())
                 .unwrap_or_else(|_| "?".to_string());

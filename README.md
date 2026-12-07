@@ -5,8 +5,7 @@
 ## 构建与安装
 
 ```bash
-cargo build --release
-./install.sh          # 装到 ~/.local/bin/aac-tui
+./install.sh          # cargo build --release + 装到 ~/.local/bin/aac-tui
 ```
 
 ## 首次使用
@@ -19,6 +18,10 @@ aac-tui --setup
 ```
 
 该命令在 `~/.local/share/aac-tui/venv` 建虚拟环境并安装依赖；网络不通时先开代理。
+venv 损坏（例如系统升级后解释器失效）时它会自动重建；`--setup` 也会顺带解包引擎。
+
+> 从旧版升级：旧克隆里的 `~/.local/share/android-ad-cleaner/backups` **不会**自动搬过来，
+> 历史渠道清单与回滚基线请自己拷到 `~/.local/state/aac-tui/backups`。
 
 ## 运行
 
@@ -27,10 +30,14 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
         [--python <解释器>] [--adb <adb 路径>] [--journal <记录文件>]
 ```
 
-- 默认引擎：编译期内嵌，首次运行解包到 `~/.local/share/aac-tui/engine-<内容摘要>/`
+- 默认引擎：编译期内嵌，首次运行解包到 `$XDG_DATA_HOME/aac-tui/engine-<内容摘要>/`
+  （默认 `~/.local/share`），旧的解包目录满 24 小时才会被清理，免得打断还在跑的实例
 - 默认表单：内置清单 + `~/.config/aac-tui/forms/*.txt`
-- 备份 / 失败现场：`~/.local/state/aac-tui/{backups,captures}`
-- 记录：`~/.local/state/aac-tui/journal.jsonl`
+- 备份 / 失败现场：`$XDG_STATE_HOME/aac-tui/{backups,captures}`（默认 `~/.local/state`）
+- 记录：`$XDG_STATE_HOME/aac-tui/journal.jsonl`
+
+环境变量：`AAC_ENGINE`（引擎目录）、`AAC_PYTHON`、`AAC_ADB`、`AAC_JOURNAL`；
+`--repo` 是 `--engine` 的别名。
 
 界面：`1` 流程 · `2` 前台 · `3` 包筛选 · `4` 发现 · `5` 记录，`Tab` 切换，`?` 看快捷键，
 `F5` 重启 adb，记录页 `M` 导出 Markdown 回执。
@@ -57,4 +64,7 @@ src/ui.rs         ratatui 渲染
 - 改 `engine/` 下的 Python 后重新 `cargo build --release`：内容摘要变化会让新二进制解包到新目录，
   不会读到旧副本。
 - 只想调 Python 时可用 `--engine ./engine` 直接跑源码树，省掉重编译。
+  TUI 拉起的子进程设了 `PYTHONDONTWRITEBYTECODE=1`，不会在源码树里留 `__pycache__`；
+  如果你手工 `python3 engine/tool/run.py`，清一下再编译：
+  `find engine -name __pycache__ -prune -exec rm -rf {} +`（混进字节码时 `build.rs` 会直接报错）。
 - 同步上游引擎（可选）：`scripts/sync-engine.sh` 会从本地的 android-ad-cleaner 克隆重新拷贝。
