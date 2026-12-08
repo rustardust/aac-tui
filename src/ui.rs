@@ -911,7 +911,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  d 停用 / e 启用（不写表单，确认时按 a 可顺便加入）"),
                 Line::raw("  i 加入表单并勾选 · o 操作 · Enter 详情"),
                 Line::raw("  y 切换：全部 → 出厂停用 → 用户停用（t 检测完会自动跳到这里）"),
-                Line::raw("  Esc 直接回到「全部表外包」（有搜索时先清搜索）"),
+                Line::raw("  Esc 清搜索 → 退出「只看某一类」→ 退出「全部表外包」，逐步回到可疑包列表"),
                 Line::raw("  t 重新检测出厂停用的包（逐包 dumpsys，几秒到几十秒）"),
                 Line::raw("  停用/启用都记 journal，可在「记录」页回滚"),
                 Line::raw(""),
