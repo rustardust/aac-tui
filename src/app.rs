@@ -213,6 +213,16 @@ pub struct DiscoverItem {
     pub hits: Vec<&'static str>,
 }
 
+/// 发现页「只看某一类」的开关（y 键循环）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverOnly {
+    All,
+    /// 只看厂商预装就停用的（enabled=2/4）
+    Factory,
+    /// 只看被用户/本程序停用的（enabled=3）
+    User,
+}
+
 pub struct DiscoverTab {
     pub items: Vec<DiscoverItem>,
     pub sel: usize,
@@ -224,8 +234,10 @@ pub struct DiscoverTab {
     pub scanned: usize,
     /// 出厂就停用的包名，和 App::factory 同步，用来做「只看这个」筛选。
     pub factory: HashSet<String>,
-    /// 只显示厂停用的包（包筛选页按 t 检测完会自动打开）。
-    pub factory_only: bool,
+    /// 用户/本程序停用的包名，和 App::user_disabled 同步。
+    pub by_user: HashSet<String>,
+    /// 只看哪一类（y 键循环）：全部 → 出厂停用 → 用户停用 → 全部。
+    pub only: DiscoverOnly,
 }
 
 impl DiscoverTab {
@@ -233,7 +245,12 @@ impl DiscoverTab {
         let q = self.query.trim().to_lowercase();
         (0..self.items.len())
             .filter(|&i| {
-                if self.factory_only && !self.factory.contains(&self.items[i].pkg) {
+                let keep = match self.only {
+                    DiscoverOnly::All => true,
+                    DiscoverOnly::Factory => self.factory.contains(&self.items[i].pkg),
+                    DiscoverOnly::User => self.by_user.contains(&self.items[i].pkg),
+                };
+                if !keep {
                     return false;
                 }
                 if !q.is_empty() {
@@ -370,8 +387,10 @@ pub struct App {
     pub tick: u64,
     /// 当前按键是否带着 Shift（流程页用来区分 Enter 与 Shift+Enter）。
     pub shift_held: bool,
-    /// 出厂就停用的包（厂商预装默认关闭），来自 adb::factory_disabled。
+    /// 出厂就停用的包（厂商预装默认关闭），来自 adb::disabled_split。
     pub factory: HashSet<String>,
+    /// 用户/本程序停用的包（enabled=3）。
+    pub user_disabled: HashSet<String>,
     /// 检测进行中，避免重复发请求。
     pub factory_pending: bool,
 }
@@ -403,6 +422,7 @@ impl App {
         let mut app = App {
             shift_held: false,
             factory: HashSet::new(),
+            user_disabled: HashSet::new(),
             factory_pending: false,
             engine_dir,
             backups_dir,
@@ -442,7 +462,8 @@ impl App {
                 scanning: false,
                 scanned: 0,
                 factory: HashSet::new(),
-                factory_only: false,
+                by_user: HashSet::new(),
+                only: DiscoverOnly::All,
             },
             modal: None,
             running: None,
@@ -589,7 +610,9 @@ impl App {
             return;
         }
         self.factory.clear();
+        self.user_disabled.clear();
         self.discover.factory.clear();
+        self.discover.by_user.clear();
         self.factory_pending = true;
         self.status = "正在检测出厂就停用的包…".to_string();
         engine::spawn_factory_query(self.adb_bin.clone(), serial, self.tx.clone());
@@ -751,29 +774,39 @@ impl App {
                 self.clamp_discover_sel();
                 self.status = format!("扫描 {scanned} 个包，表单外候选 {candidates} 个");
             }
-            Msg::FactoryDisabled { serial, list } => {
+            Msg::FactoryDisabled { serial, factory, by_user } => {
                 self.factory_pending = false;
                 if self.serial.as_deref() == Some(serial.as_str()) {
-                    self.factory = list.iter().cloned().collect();
-                    self.discover.factory = list.iter().cloned().collect();
-                    if list.is_empty() {
-                        self.discover.factory_only = false;
-                        self.status = "没有检测到出厂就停用的包".to_string();
+                    self.factory = factory.iter().cloned().collect();
+                    self.user_disabled = by_user.iter().cloned().collect();
+                    self.discover.factory = factory.iter().cloned().collect();
+                    self.discover.by_user = by_user.iter().cloned().collect();
+                    let only = if !factory.is_empty() {
+                        DiscoverOnly::Factory
+                    } else if !by_user.is_empty() {
+                        DiscoverOnly::User
                     } else {
-                        // 直接切到「发现」页并只显示这些包，省得在表单里翻。
+                        DiscoverOnly::All
+                    };
+                    let empty = factory.is_empty() && by_user.is_empty();
+                    self.discover.only = only;
+                    if empty {
+                        self.status = "没有检测到停用的包".to_string();
+                    } else {
+                        // 直接切到「发现」页并只显示这一类，省得在表单里翻。
                         self.discover.show_all = true;
-                        self.discover.factory_only = true;
                         self.discover.sel = 0;
                         self.discover.search = false;
                         self.tab = Tab::Discover;
-                        // 发现页的包列表可能还没扫过，先扫一次，扫完会按 factory_only 过滤。
+                        // 发现页的包列表可能还没扫过，先扫一次，扫完会按 only 过滤。
                         if self.discover.items.is_empty() && !self.discover.scanning {
                             self.refresh_discover();
                         }
                         self.clamp_discover_sel();
                         self.status = format!(
-                            "出厂就停用的包 {} 个，已列在「发现」页（x 看全部表外包，y 取消只看）",
-                            list.len()
+                            "出厂停用 {} 个，用户停用 {} 个（已在「发现」页，y 切换看哪一类）",
+                            factory.len(),
+                            by_user.len()
                         );
                     }
                 }
@@ -1351,15 +1384,24 @@ impl App {
                 };
             }
             KeyCode::Char('y') => {
-                if self.discover.factory.is_empty() {
-                    self.status = "还没检测过出厂停用的包：去包筛选页按 t".to_string();
+                let d = &mut self.discover;
+                if d.factory.is_empty() && d.by_user.is_empty() {
+                    self.status = "还没检测过停用的包：按 t 检测一次".to_string();
                 } else {
-                    self.discover.factory_only = !self.discover.factory_only;
-                    self.discover.sel = 0;
-                    self.status = if self.discover.factory_only {
-                        format!("只显示出厂停用的包（{} 个）", self.discover.factory.len())
-                    } else {
-                        "显示全部表单外包".to_string()
+                    d.only = match d.only {
+                        DiscoverOnly::All => DiscoverOnly::Factory,
+                        DiscoverOnly::Factory => DiscoverOnly::User,
+                        DiscoverOnly::User => DiscoverOnly::All,
+                    };
+                    d.sel = 0;
+                    self.status = match d.only {
+                        DiscoverOnly::All => "显示全部表外包".to_string(),
+                        DiscoverOnly::Factory => {
+                            format!("只看出厂停用的包（{} 个）", d.factory.len())
+                        }
+                        DiscoverOnly::User => {
+                            format!("只看用户停用的包（{} 个）", d.by_user.len())
+                        }
                     };
                 }
             }

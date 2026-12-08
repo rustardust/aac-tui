@@ -7,7 +7,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{App, Modal, PkgStatus, StepState, Tab};
+use crate::app::{App, DiscoverOnly, Modal, PkgStatus, StepState, Tab};
 
 const ACCENT: Color = Color::Cyan;
 const OK: Color = Color::Green;
@@ -119,7 +119,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Tab::Journal => {
             "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · v 关开发者模式 · R 重载 · ? 帮助"
         }
-        Tab::Discover => "o 操作 · d/e 停用启用 · y 只看出厂停用 · a 顺带加表单 · i 加表单 · Enter 详情 · / 搜索 · r 重扫",
+        Tab::Discover => "o 操作 · d/e 停用启用 · y 全部/出厂停用/用户停用 · t 重测 · a 顺带加表单 · i 加表单 · Enter 详情 · / 搜索",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
@@ -506,12 +506,11 @@ fn draw_discover(f: &mut Frame, area: Rect, app: &mut App) {
             d.scanned,
             d.candidate_count(),
             visible.len(),
-            if d.factory_only {
-                "（只看出厂停用）"
-            } else if d.show_all {
-                "（全部表外包）"
-            } else {
-                ""
+            match d.only {
+                DiscoverOnly::Factory => "（只看出厂停用）",
+                DiscoverOnly::User => "（只看用户停用）",
+                DiscoverOnly::All if d.show_all => "（全部表外包）",
+                DiscoverOnly::All => "",
             }
         )
     };
@@ -548,6 +547,8 @@ fn draw_discover(f: &mut Frame, area: Rect, app: &mut App) {
             let it = &app.discover.items[idx];
             let (state, style) = if it.disabled && app.factory.contains(&it.pkg) {
                 ("出厂停用", Style::default().fg(DIM))
+            } else if it.disabled && app.user_disabled.contains(&it.pkg) {
+                ("用户停用", Style::default().fg(OK))
             } else if it.disabled {
                 ("已停用", Style::default().fg(OK))
             } else {
@@ -909,7 +910,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  / 搜索包名 · x 显示全部表外包 · r 重新扫描"),
                 Line::raw("  d 停用 / e 启用（不写表单，确认时按 a 可顺便加入）"),
                 Line::raw("  i 加入表单并勾选 · o 操作 · Enter 详情"),
-                Line::raw("  y 只列出厂停用的包（包筛选页 t 检测完会自动跳到这里）"),
+                Line::raw("  y 切换：全部 → 出厂停用 → 用户停用（t 检测完会自动跳到这里）"),
                 Line::raw("  t 重新检测出厂停用的包（逐包 dumpsys，几秒到几十秒）"),
                 Line::raw("  停用/启用都记 journal，可在「记录」页回滚"),
                 Line::raw(""),

@@ -349,21 +349,29 @@ pub fn pkg_state(adb: &str, serial: &str, pkg: &str) -> Result<PkgState, String>
 /// Android 的启用状态：0 默认、1 启用、2 停用、3 被用户停用、4 用到时才启用。
 /// `pm disable-user`（本程序的停用）写的是 3，厂商预置的停用是 2 或 4，
 /// 所以能把「它本来就是这样」和「我们动过」分开。
-pub fn factory_disabled(adb: &str, serial: &str) -> Result<Vec<String>, String> {
+/// 把「已经停用」的包分成两堆：出厂就停用的（2 / 4）和被用户/本程序停用的（3）。
+pub fn disabled_split(
+    adb: &str,
+    serial: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
     let out = run(adb, &["-s", serial, "shell", "pm list packages --user 0 -d"])?;
-    let mut hits: Vec<String> = Vec::new();
+    let mut factory: Vec<String> = Vec::new();
+    let mut by_user: Vec<String> = Vec::new();
     for line in out.lines() {
         let Some(pkg) = line.trim().strip_prefix("package:") else {
             continue;
         };
         if let Ok(state) = pkg_state(adb, serial, pkg) {
-            if matches!(state.enabled, Some(2) | Some(4)) {
-                hits.push(pkg.to_string());
+            match state.enabled {
+                Some(2) | Some(4) => factory.push(pkg.to_string()),
+                Some(3) => by_user.push(pkg.to_string()),
+                _ => {}
             }
         }
     }
-    hits.sort();
-    Ok(hits)
+    factory.sort();
+    by_user.sort();
+    Ok((factory, by_user))
 }
 
 fn extract_i32(text: &str, key: &str) -> Option<i32> {
@@ -641,11 +649,12 @@ esac
     }
 
     #[test]
-    fn factory_disabled_skips_user_disabled() {
+    fn disabled_split_separates_factory_and_user() {
         let adb = fake_adb();
-        let list = factory_disabled(&adb, "S1").unwrap();
+        let (factory, by_user) = disabled_split(&adb, "S1").unwrap();
         // 2 = 停用（厂商预置）、4 = 用到时才启用，都算出厂停用；3 是我们自己关的。
-        assert_eq!(list, vec!["com.a".to_string(), "com.c".to_string()]);
+        assert_eq!(factory, vec!["com.a".to_string(), "com.c".to_string()]);
+        assert_eq!(by_user, vec!["com.b".to_string()]);
         let _ = std::fs::remove_file(&adb);
     }
 
