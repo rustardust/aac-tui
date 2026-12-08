@@ -58,6 +58,11 @@ pub fn labels_dir() -> Result<PathBuf, String> {
     Ok(state_dir()?.join("labels"))
 }
 
+/// 卸载前备份下来的安装包：每台设备一个目录，文件名就是包名。
+pub fn apks_dir() -> Result<PathBuf, String> {
+    Ok(state_dir()?.join("apks"))
+}
+
 /// 解包后的引擎目录；内容没变就复用已有目录。
 pub fn ensure_engine() -> Result<PathBuf, String> {
     ensure_engine_in(&ENGINE, ENGINE_HASH, &data_dir()?, PRUNE_AGE)

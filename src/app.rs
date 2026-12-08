@@ -30,6 +30,8 @@ pub enum Tab {
     Packages,
     Discover,
     UserPkgs,
+    /// 安装 APK：列本地备份和下载目录里的安装包。
+    Apk,
     Journal,
 }
 
@@ -40,7 +42,8 @@ impl Tab {
             Tab::Foreground => Tab::Packages,
             Tab::Packages => Tab::Discover,
             Tab::Discover => Tab::UserPkgs,
-            Tab::UserPkgs => Tab::Journal,
+            Tab::UserPkgs => Tab::Apk,
+            Tab::Apk => Tab::Journal,
             Tab::Journal => Tab::Flow,
         }
     }
@@ -52,7 +55,8 @@ impl Tab {
             Tab::Packages => Tab::Foreground,
             Tab::Discover => Tab::Packages,
             Tab::UserPkgs => Tab::Discover,
-            Tab::Journal => Tab::UserPkgs,
+            Tab::Apk => Tab::UserPkgs,
+            Tab::Journal => Tab::Apk,
         }
     }
 
@@ -63,7 +67,8 @@ impl Tab {
             Tab::Packages => 2,
             Tab::Discover => 3,
             Tab::UserPkgs => 4,
-            Tab::Journal => 5,
+            Tab::Apk => 5,
+            Tab::Journal => 6,
         }
     }
 }
@@ -264,6 +269,48 @@ pub struct UserPkg {
     pub source_known: bool,
 }
 
+/// 本地一个 APK 文件（备份下来的或下载目录里的）。
+pub struct LocalApk {
+    pub path: PathBuf,
+    pub name: String,
+    /// 「备份」「下载」「桌面」
+    pub source: &'static str,
+    /// 从 APK 里读出来的包名（还没读到时是 None）。
+    pub pkg: Option<String>,
+    pub label: Option<String>,
+    pub size: u64,
+}
+
+pub struct ApkTab {
+    pub items: Vec<LocalApk>,
+    pub sel: usize,
+    pub query: String,
+    pub search: bool,
+    pub loaded: bool,
+    /// 后台认包名的线程还在跑。
+    pub scanning: bool,
+}
+
+impl ApkTab {
+    pub fn visible(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        (0..self.items.len())
+            .filter(|&i| {
+                let it = &self.items[i];
+                q.is_empty()
+                    || it.name.to_lowercase().contains(&q)
+                    || it.pkg.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                    || it.label.as_deref().unwrap_or("").to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub fn current(&self) -> Option<&LocalApk> {
+        let vis = self.visible();
+        vis.get(self.sel).map(|&i| &self.items[i])
+    }
+}
+
 pub struct UserPkTab {
     pub items: Vec<UserPkg>,
     pub sel: usize,
@@ -451,6 +498,7 @@ pub struct App {
     pub journal: JournalTab,
     pub discover: DiscoverTab,
     pub userpk: UserPkTab,
+    pub apktab: ApkTab,
     /// 全机已安装包（`pm list packages --user 0`），「用户包」页用。
     pub all_installed: Vec<String>,
     /// 其中用户自己装的（`pm list packages -3`）。
@@ -467,6 +515,8 @@ pub struct App {
     pub sources: HashMap<String, bool>,
     /// 最近一次失败的提示：停在状态栏里，直到用户按下一个键（免得被轮询消息顶掉）。
     pub last_error: Option<String>,
+    /// 状态栏文案是第几拍设的：后台轮询的统计信息别盖掉刚做完的操作结果。
+    pub status_tick: u64,
     pub modal: Option<Modal>,
     pub running: Option<Running>,
     active_kind: Option<JobKind>,
@@ -553,6 +603,7 @@ impl App {
             },
             sources: HashMap::new(),
             last_error: None,
+            status_tick: 0,
             userpk: UserPkTab {
                 items: Vec::new(),
                 sel: 0,
@@ -560,6 +611,14 @@ impl App {
                 query: String::new(),
                 search: false,
                 loaded: false,
+            },
+            apktab: ApkTab {
+                items: Vec::new(),
+                sel: 0,
+                query: String::new(),
+                search: false,
+                loaded: false,
+                scanning: false,
             },
             all_installed: Vec::new(),
             third_party: HashSet::new(),
@@ -755,7 +814,9 @@ impl App {
         self.discover.factory.clear();
         self.discover.by_user.clear();
         self.factory_pending = true;
-        self.status = "正在检测出厂就停用的包…".to_string();
+        if self.tick.saturating_sub(self.status_tick) > 30 {
+            self.status = "正在检测出厂就停用的包…".to_string();
+        }
         engine::spawn_factory_query(self.adb_bin.clone(), serial, self.tx.clone());
     }
 
@@ -946,12 +1007,14 @@ impl App {
                     if empty {
                         self.status = "没有检测到停用的包".to_string();
                     } else if !jump {
-                        // 自动检测（选设备/刷新时跑）不抢页面，只更新计数。
-                        self.status = format!(
-                            "出厂停用 {} 个，用户停用 {} 个（发现页 y 切换查看）",
-                            factory.len(),
-                            by_user.len()
-                        );
+                        // 自动检测（选设备/刷新时跑）不抢页面，也不抢状态栏。
+                        if self.tab == Tab::Discover {
+                            self.status = format!(
+                                "出厂停用 {} 个，用户停用 {} 个（发现页 y 切换查看）",
+                                factory.len(),
+                                by_user.len()
+                            );
+                        }
                     } else {
                         // 按 t 手动检测：切到「发现」页并只显示这一类。
                         self.discover.only = only;
@@ -1008,10 +1071,13 @@ impl App {
                     self.pkgs.items.iter().map(|i| i.pkg.as_str()).collect();
                 self.discover.items.retain(|d| !form_set.contains(d.pkg.as_str()));
                 let (total, installed, enabled, _) = self.pkgs.counts();
-                self.status = format!(
-                    "表单 {total} 个包：已安装 {installed}，启用中 {enabled}（本机已停用 {} 个包）",
-                    disabled.len()
-                );
+                // 刚做完操作（卸载/安装）时别用它盖掉结果提示。
+                if self.tick.saturating_sub(self.status_tick) > 90 {
+                    self.status = format!(
+                        "表单 {total} 个包：已安装 {installed}，启用中 {enabled}（本机已停用 {} 个包）",
+                        disabled.len()
+                    );
+                }
                 self.clamp_pkg_sel();
                 self.clamp_discover_sel();
                 self.rebuild_userpk();
@@ -1036,6 +1102,7 @@ impl App {
                 // 失败时把原因直接摆在状态栏，别只留一个 ✖ 让人去翻日志。
                 if ok {
                     self.status = format!("{done}/{total} · {pkg} {mark}");
+                    self.status_tick = self.tick;
                 } else {
                     let short: String = msg.replace('\n', " ").chars().take(90).collect();
                     self.last_error = Some(format!("{pkg} 失败：{short}"));
@@ -1052,6 +1119,7 @@ impl App {
                 self.refresh_packages();
                 self.auto_export_receipt();
                 self.status = format!("{label}完成：成功 {ok}，失败 {fail}");
+                self.status_tick = self.tick;
             }
             Msg::PkgAction { pkg, action, ok, msg } => {
                 let mark = if ok { "✔" } else { "✖" };
@@ -1059,9 +1127,14 @@ impl App {
                 // 单个操作失败时同样把原因留在状态栏（轮询消息会顶掉 status，所以走 last_error）。
                 if ok {
                     self.status = format!("{}完成：{pkg}", action.label());
+                    self.status_tick = self.tick;
                 } else {
                     let short: String = msg.replace('\n', " ").chars().take(90).collect();
                     self.last_error = Some(format!("{pkg} {}失败：{short}", action.label()));
+                }
+                if action == PkgAction::Uninstall && ok {
+                    // 又多了一份备份，下次进「安装 APK」页要重新列目录。
+                    self.apktab.loaded = false;
                 }
                 if let Some(item) = self.pkgs.items.iter_mut().find(|i| i.pkg == pkg) {
                     match action {
@@ -1205,6 +1278,53 @@ impl App {
                     }
                 }
             }
+            Msg::ApkInfo { path, info } => {
+                if let Some(item) = self.apktab.items.iter_mut().find(|i| i.path == path) {
+                    if let Some((pkg, label)) = info {
+                        item.pkg = Some(pkg);
+                        item.label = label;
+                    }
+                }
+            }
+            Msg::ApkScanDone => {
+                self.apktab.scanning = false;
+                if self.tick.saturating_sub(self.status_tick) > 30 {
+                    self.status = format!("找到 {} 个本地 APK", self.apktab.items.len());
+                }
+            }
+            Msg::Installed { path, ok, msg } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if ok {
+                    self.log(format!("✔ 安装 {name}：{msg}"));
+                    self.status = format!("已安装 {name}");
+                    self.status_tick = self.tick;
+                    // 装完把 APK 收进本机备份目录：以后卸载、回滚都用得上。
+                    let pkg = self
+                        .apktab
+                        .items
+                        .iter()
+                        .find(|i| i.path == path)
+                        .and_then(|i| i.pkg.clone());
+                    if let (Some(pkg), Some(serial), Ok(dir)) =
+                        (pkg, self.serial.clone(), crate::bundle::apks_dir())
+                    {
+                        let dir = dir.join(crate::labels::file_safe(&serial));
+                        let _ = std::fs::create_dir_all(&dir);
+                        let dest = dir.join(format!("{pkg}.apk"));
+                        if !dest.is_file() {
+                            let _ = std::fs::copy(&path, &dest);
+                        }
+                    }
+                    self.refresh_packages();
+                    self.scan_apks();
+                } else {
+                    let short: String = msg.replace('\n', " ").chars().take(90).collect();
+                    self.last_error = Some(format!("安装 {name} 失败：{short}"));
+                }
+            }
             Msg::Error(e) => {
                 self.log(format!("错误：{e}"));
                 self.status = e;
@@ -1286,6 +1406,10 @@ impl App {
             self.userpk_search_key(key.code);
             return;
         }
+        if self.tab == Tab::Apk && self.apktab.search {
+            self.apk_search_key(key.code);
+            return;
+        }
         match key.code {
             KeyCode::Tab => self.goto(self.tab.next()),
             KeyCode::BackTab => self.goto(self.tab.prev()),
@@ -1294,7 +1418,8 @@ impl App {
             KeyCode::Char('3') => self.goto(Tab::Packages),
             KeyCode::Char('4') => self.goto(Tab::Discover),
             KeyCode::Char('5') => self.goto(Tab::UserPkgs),
-            KeyCode::Char('6') => self.goto(Tab::Journal),
+            KeyCode::Char('6') => self.goto(Tab::Apk),
+            KeyCode::Char('7') => self.goto(Tab::Journal),
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::F(5) => self.restart_adb(),
@@ -1310,6 +1435,7 @@ impl App {
                 Tab::Foreground => self.fg_key(key.code),
                 Tab::Packages => self.pkg_key(key.code),
                 Tab::Journal => self.journal_key(key.code),
+                Tab::Apk => self.apk_key(key.code),
                 Tab::Discover => self.discover_key(key.code),
                 Tab::UserPkgs => self.userpk_key(key.code),
             },
@@ -1349,6 +1475,9 @@ impl App {
             } else {
                 self.status = "先选设备".to_string();
             }
+        }
+        if tab == Tab::Apk && !self.apktab.loaded && !self.apktab.scanning {
+            self.scan_apks();
         }
         if tab == Tab::Discover && !self.discover.loaded && !self.discover.scanning {
             if self.serial.is_some() {
@@ -1754,6 +1883,144 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// 「安装 APK」页要看的目录：本机备份目录、下载、桌面。
+    fn apks_dirs(&self) -> Vec<(PathBuf, &'static str)> {
+        let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
+        if let (Some(serial), Ok(dir)) = (&self.serial, crate::bundle::apks_dir()) {
+            out.push((dir.join(crate::labels::file_safe(serial)), "备份"));
+        }
+        if let Ok(home) = crate::bundle::home() {
+            out.push((home.join("Downloads"), "下载"));
+            out.push((home.join("桌面"), "桌面"));
+        }
+        out
+    }
+
+    /// 列目录 + 后台认包名（读 APK 清单，不装不跑）。
+    pub fn scan_apks(&mut self) {
+        let mut items: Vec<LocalApk> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for (dir, source) in self.apks_dirs() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if path.extension().map(|x| x.eq_ignore_ascii_case("apk")) != Some(true) {
+                        return None;
+                    }
+                    let md = e.metadata().ok()?;
+                    let mtime = md.modified().ok()?;
+                    Some((path, md.len(), mtime))
+                })
+                .collect();
+            files.sort_by(|a, b| b.2.cmp(&a.2));
+            for (path, size, _) in files.into_iter().take(200) {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                items.push(LocalApk { path, name, source, pkg: None, label: None, size });
+            }
+        }
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        self.apktab.items = items;
+        self.apktab.sel = 0;
+        self.apktab.loaded = true;
+        if paths.is_empty() {
+            self.apktab.scanning = false;
+            self.status = "本地没找到 APK（备份目录、~/Downloads、~/桌面 都是空的）".to_string();
+        } else {
+            self.apktab.scanning = true;
+            if self.tick.saturating_sub(self.status_tick) > 30 {
+                self.status = format!("找到 {} 个本地 APK，正在读包名…", paths.len());
+            }
+            engine::spawn_apk_scan(paths, self.tx.clone());
+        }
+    }
+
+    fn move_apk(&mut self, delta: isize) {
+        let len = self.apktab.visible().len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.apktab.sel as isize;
+        self.apktab.sel = (cur + delta).clamp(0, len as isize - 1) as usize;
+    }
+
+    fn apk_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.move_apk(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_apk(1),
+            KeyCode::PageUp => self.move_apk(-10),
+            KeyCode::PageDown => self.move_apk(10),
+            KeyCode::Home => self.apktab.sel = 0,
+            KeyCode::End => self.apktab.sel = self.apktab.visible().len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(item) = self.apktab.current() {
+                    let path = item.path.clone();
+                    self.install_apk(path);
+                }
+            }
+            KeyCode::Char('/') => {
+                self.apktab.search = true;
+                self.apktab.sel = 0;
+                self.status = "输入文件名或包名片段，Enter 确认，Esc 退出搜索".to_string();
+            }
+            KeyCode::Char('r') => {
+                self.apktab.loaded = false;
+                self.scan_apks();
+            }
+            _ => {}
+        }
+    }
+
+    fn apk_search_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.apktab.search = false;
+                self.status = "搜索已关闭".to_string();
+            }
+            KeyCode::Enter => {
+                self.apktab.search = false;
+                self.status = format!(
+                    "筛选：{}",
+                    if self.apktab.query.is_empty() { "无" } else { &self.apktab.query }
+                );
+            }
+            KeyCode::Backspace => {
+                self.apktab.query.pop();
+                self.apktab.sel = 0;
+            }
+            KeyCode::Up => self.move_apk(-1),
+            KeyCode::Down => self.move_apk(1),
+            KeyCode::Char(c) if !c.is_control() => {
+                self.apktab.query.push(c);
+                self.apktab.sel = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn install_apk(&mut self, path: PathBuf) {
+        let Some(serial) = self.serial.clone() else {
+            self.status = "先选设备".to_string();
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.log(format!("▶ 安装 {name}"));
+        self.status = format!("安装中… {name}");
+        engine::spawn_install(self.adb_bin.clone(), serial, path, self.tx.clone());
     }
 
     fn userpk_quick(&mut self, action: PkgAction) {

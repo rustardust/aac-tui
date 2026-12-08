@@ -99,6 +99,61 @@ pub fn read_label(adb_bin: &str, serial: &str, apk: &str) -> Result<Option<Strin
     }
 }
 
+// ---------------------------------------------------------------- 本地 APK
+
+fn local_slice(path: &std::path::Path, off: u64, len: usize) -> Result<Vec<u8>, String> {
+    use std::io::Seek;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}：{e}", path.display()))?;
+    f.seek(std::io::SeekFrom::Start(off))
+        .map_err(|e| format!("{}：{e}", path.display()))?;
+    let mut buf = vec![0u8; len];
+    let mut got = 0usize;
+    while got < len {
+        match f.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) => return Err(format!("{}：{e}", path.display())),
+        }
+    }
+    buf.truncate(got);
+    Ok(buf)
+}
+
+fn local_entries(path: &std::path::Path) -> Result<HashMap<String, Entry>, String> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("{}：{e}", path.display()))?
+        .len();
+    let tail_len = TAIL.min(size);
+    let tail = local_slice(path, size - tail_len, tail_len as usize)?;
+    let (cd_off, cd_size) =
+        parse_eocd(&tail).ok_or_else(|| format!("{}：不是完整的 zip（zip64？）", path.display()))?;
+    let cd = local_slice(path, cd_off, cd_size as usize)?;
+    Ok(parse_cd(&cd))
+}
+
+fn local_entry(path: &std::path::Path, entry: &Entry) -> Result<Vec<u8>, String> {
+    let want = 30 + LOCAL_SLACK + entry.csize;
+    let buf = local_slice(path, entry.lho, want as usize)?;
+    entry_payload(&buf, entry).ok_or_else(|| format!("{}：zip 条目解压失败", path.display()))
+}
+
+/// 本地 APK 的（包名, 应用名），用来在「安装 APK」页认人。读不出来就返回 None。
+pub fn local_apk_info(path: &std::path::Path) -> Option<(String, Option<String>)> {
+    let entries = local_entries(path).ok()?;
+    let man = entries.get("AndroidManifest.xml")?;
+    let xml = local_entry(path, man).ok()?;
+    let pkg = axml_manifest_package(&xml)?;
+    let label = match axml_label(&xml) {
+        Some(Label::Text(text)) => Some(text),
+        Some(Label::Ref(id)) => entries
+            .get("resources.arsc")
+            .and_then(|e| local_entry(path, e).ok())
+            .and_then(|table| arsc_lookup(&table, id)),
+        None => None,
+    };
+    Some((pkg, label))
+}
+
 // ---------------------------------------------------------------- zip
 
 #[derive(Clone, Copy, Debug)]

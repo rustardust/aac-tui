@@ -32,6 +32,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Journal => draw_journal(f, chunks[1], app),
         Tab::Discover => draw_discover(f, chunks[1], app),
         Tab::UserPkgs => draw_userpk(f, chunks[1], app),
+        Tab::Apk => draw_apk(f, chunks[1], app),
     }
     draw_footer(f, chunks[2], app);
     if let Some(modal) = &app.modal {
@@ -51,7 +52,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Line::from(" 3 包筛选 "),
         Line::from(" 4 发现 "),
         Line::from(" 5 用户包 "),
-        Line::from(" 6 记录 "),
+        Line::from(" 6 装 APK "),
+        Line::from(" 7 记录 "),
     ])
     .select(app.tab.index())
     .style(Style::default().fg(DIM))
@@ -125,6 +127,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
         Tab::Discover => "o 操作 · d/e 停用启用 · y 全部/出厂停用/用户停用 · Esc 回全部 · t 重测 · a 加表单 · i 加表单 · Enter 详情 · / 搜索",
         Tab::UserPkgs => "y 厂商预装/手动安装 · d 停用 · e 启用 · o/Enter 菜单 · / 搜索 · r 重读 · F5 刷新 adb",
+        Tab::Apk => "Enter 安装选中的 APK · / 搜索 · r 重扫目录 · 目录里放 apk 就会出现在这里",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(status).style(status_style), cols[0]);
@@ -543,6 +546,77 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &mut App) {
         )
         .highlight_symbol("▶ ");
     let mut state = TableState::default().with_selected(Some(app.pkgs.sel));
+    f.render_stateful_widget(table, inner, &mut state);
+}
+
+fn draw_apk(f: &mut Frame, area: Rect, app: &mut App) {
+    let query = if app.apktab.query.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" · 搜索「{}」", app.apktab.query.trim())
+    };
+    let scanning = if app.apktab.scanning { " · 正在读包名…" } else { "" };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(
+            format!(
+                " 安装 APK：本地 {} 个{scanning}{query} ",
+                app.apktab.items.len()
+            ),
+            Style::default().fg(ACCENT),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if app.serial.is_none() {
+        f.render_widget(
+            Paragraph::new("先选设备（D 重新扫描）。备份目录按设备分开，装之前要知道装给哪台。")
+                .style(Style::default().fg(DIM)),
+            inner,
+        );
+        return;
+    }
+    if app.apktab.items.is_empty() {
+        let text = "没有可安装的 APK。
+
+打包下载的 apk 放进 ~/Downloads 或 ~/桌面，再按 r；
+从手机上卸载的包会自动备份到 ~/.local/state/aac-tui/apks/<序列号>/，也列在这里。";
+        f.render_widget(Paragraph::new(text).style(Style::default().fg(DIM)), inner);
+        return;
+    }
+
+    let visible = app.apktab.visible();
+    let rows: Vec<Row> = visible
+        .iter()
+        .map(|&idx| {
+            let item = &app.apktab.items[idx];
+            let size = format!("{:.1} MB", item.size as f64 / 1_048_576.0);
+            Row::new(vec![
+                Cell::from(fit(&item.name, 46)),
+                Cell::from(item.pkg.clone().unwrap_or_else(|| "…".to_string()))
+                    .style(Style::default().fg(DIM)),
+                Cell::from(item.label.clone().unwrap_or_else(|| "—".to_string())),
+                Cell::from(item.source).style(Style::default().fg(DIM)),
+                Cell::from(size).style(Style::default().fg(DIM)),
+            ])
+        })
+        .collect();
+    let header = Row::new(vec!["文件", "包名", "应用", "来源", "大小"])
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Length(46),
+        Constraint::Length(34),
+        Constraint::Min(10),
+        Constraint::Length(6),
+        Constraint::Length(9),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ");
+    let mut state = TableState::default();
+    state.select(Some(app.apktab.sel.min(visible.len().saturating_sub(1))));
     f.render_stateful_widget(table, inner, &mut state);
 }
 
@@ -1018,7 +1092,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             f.render_widget(block, rect);
             let text = vec![
                 Line::styled("全局", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Line::raw("  1~6 或 Tab        切换页面        ? 帮助    q 退出"),
+                Line::raw("  1~7 或 Tab        切换页面        ? 帮助    q 退出"),
                 Line::raw("  D                 重新扫描设备"),
                 Line::raw("  Esc               中止当前步骤 / 停止批量（手机上的改动不回滚）"),
                 Line::raw("  F5                重启 adb（kill-server → start-server）并重连"),
@@ -1068,6 +1142,14 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  y                 切换：厂商预装的用户应用 ↔ 自己手动装的"),
                 Line::raw("  d 停用 · e 启用 · o 或 Enter 菜单（卸载/卸载锁定/详情）"),
                 Line::raw("  / 搜索包名 · r 重读 · 这里只是列出，不改「包筛选」的表单"),
+                Line::raw(""),
+                Line::styled(
+                    "安装 APK（列表来自本机备份目录、~/Downloads、~/桌面）",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Line::raw("  Enter             安装选中的 APK（adb install -r，确认框里写清路径）"),
+                Line::raw("  / 搜索文件名或包名 · r 重扫目录"),
+                Line::raw("  卸载包之前程序会先把安装包备份到 apks/<序列号>/，装不回来就靠它"),
                 Line::raw(""),
                 Line::styled(
                     "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚。",

@@ -115,6 +115,18 @@ pub enum Msg {
         labels: HashMap<String, String>,
         done: bool,
     },
+    /// 本地 APK 扫描：认出包名/应用名后逐条补上。
+    ApkInfo {
+        path: PathBuf,
+        info: Option<(String, Option<String>)>,
+    },
+    ApkScanDone,
+    /// 安装本地 APK 的结果。
+    Installed {
+        path: PathBuf,
+        ok: bool,
+        msg: String,
+    },
     Error(String),
 }
 
@@ -597,7 +609,12 @@ pub fn spawn_pkg_action(
                     // 回执/记录里写清是「卸载保留数据」，回滚时就能找回数据。
                     journal_action = "uninstall-keep".to_string();
                 }
-                match adb::uninstall_pkg(&adb_bin, &serial, &pkg, keep) {
+                let uninstall = if keep {
+                    adb::uninstall_with_backup(&adb_bin, &serial, &pkg)
+                } else {
+                    adb::uninstall_pkg(&adb_bin, &serial, &pkg, false)
+                };
+                match uninstall {
                     Ok(out) => {
                         thread::sleep(Duration::from_millis(180));
                         let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
@@ -711,4 +728,27 @@ mod tests {
         assert!(output.contains("leftover=[none]"), "{output}");
         assert!(output.contains("kept=[yes]"), "{output}");
     }
+}
+
+/// 安装一个本地 APK 文件（在后台跑，界面不卡）。
+pub fn spawn_install(adb_bin: String, serial: String, path: PathBuf, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let result = adb::install_apk_file(&adb_bin, &serial, &path);
+        let (ok, msg) = match result {
+            Ok(out) => (true, out),
+            Err(e) => (false, e),
+        };
+        let _ = tx.send(Msg::Installed { path, ok, msg });
+    });
+}
+
+/// 扫描一批本地 APK，逐个认包名和应用名（读 zip 里的清单，不装不跑）。
+pub fn spawn_apk_scan(paths: Vec<PathBuf>, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        for path in paths {
+            let info = crate::labels::local_apk_info(&path);
+            let _ = tx.send(Msg::ApkInfo { path, info });
+        }
+        let _ = tx.send(Msg::ApkScanDone);
+    });
 }

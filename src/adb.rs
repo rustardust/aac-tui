@@ -515,6 +515,12 @@ pub fn restore_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String>
     if !package_missing(&err) {
         return Err(err);
     }
+    // 卸载前程序会把安装包拷到 ~/.local/state/aac-tui/apks/<序列号>/<包名>.apk，
+    // 有它就先用它装回去：版本和当时一模一样，比翻预装目录靠谱。
+    if let Some(apk) = local_backup(serial, pkg) {
+        let out = install_apk_file(adb, serial, &apk)?;
+        return Ok(format!("{out}；已从本地备份 {} 重新安装", apk.display()));
+    }
     let Some(apk) = preinstall_apk(adb, serial, pkg)? else {
         // 自己装的应用（应用商店/手装 APK）卸载时安装包就被删了，机器上没有副本，
         // 这里只能把话说清楚，别让人以为程序坏了。
@@ -524,6 +530,101 @@ pub fn restore_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String>
     };
     let out = shell(adb, serial, &format!("pm install -r --user 0 {apk}"))?;
     Ok(format!("{out}；已从预装目录 {apk} 重新安装"))
+}
+
+/// 本地备份的 APK 路径（存在才算数）。
+pub fn local_backup(serial: &str, pkg: &str) -> Option<std::path::PathBuf> {
+    let path = crate::bundle::apks_dir()
+        .ok()?
+        .join(crate::labels::file_safe(serial))
+        .join(format!("{pkg}.apk"));
+    path.is_file().then_some(path)
+}
+
+/// 取设备上这个包的 APK 路径（`pm path`）。
+pub fn apk_path(adb: &str, serial: &str, pkg: &str) -> Result<Option<String>, String> {
+    if !valid_pkg(pkg) {
+        return Err("包名不合法".to_string());
+    }
+    let out = shell(adb, serial, &format!("pm path {pkg}"))?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("package:"))
+        .map(|l| l.to_string())
+        .next())
+}
+
+/// 把设备上的 APK 拷到本地（`adb pull`，大包给足时间）。
+pub fn pull_apk(
+    adb: &str,
+    serial: &str,
+    remote: &str,
+    local: &std::path::Path,
+) -> Result<u64, String> {
+    if let Some(dir) = local.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}：{e}", dir.display()))?;
+    }
+    let mut cmd = Command::new(adb);
+    cmd.args(["-s", serial, "pull", remote])
+        .arg(local)
+        .stdin(Stdio::null());
+    let (ok, _out, err) = output_with_timeout(&mut cmd, "adb pull", Duration::from_secs(900))?;
+    if !ok {
+        return Err(String::from_utf8_lossy(&err).trim().to_string());
+    }
+    Ok(std::fs::metadata(local).map(|m| m.len()).unwrap_or(0))
+}
+
+/// 卸载前把安装包备份到本地：误卸载还能装回来，也顺便当版本存档。
+pub fn backup_apk(
+    adb: &str,
+    serial: &str,
+    pkg: &str,
+) -> Result<std::path::PathBuf, String> {
+    let dir = crate::bundle::apks_dir()?.join(crate::labels::file_safe(serial));
+    let local = dir.join(format!("{pkg}.apk"));
+    let Some(remote) = apk_path(adb, serial, pkg)? else {
+        return Err(format!("{pkg} 现在没装，没有安装包可备份"));
+    };
+    if local.is_file() {
+        // 已经备份过同一个包就不用再拉一次（大多数情况是同一版本）。
+        return Ok(local);
+    }
+    pull_apk(adb, serial, &remote, &local)?;
+    Ok(local)
+}
+
+/// 卸载 + 先备份。备份失败就不卸载——宁可不动，也别再出现「删了就回不来」。
+pub fn uninstall_with_backup(adb: &str, serial: &str, pkg: &str) -> Result<String, String> {
+    let backup = backup_apk(adb, serial, pkg)
+        .map_err(|e| format!("先把安装包备份到本地失败，没有卸载：{e}"))?;
+    let out = uninstall_pkg(adb, serial, pkg, true)?;
+    Ok(format!("{out}（安装包已存到 {}）", backup.display()))
+}
+
+/// 安装本地 APK 文件（`adb install -r`）。
+pub fn install_apk_file(
+    adb: &str,
+    serial: &str,
+    local: &std::path::Path,
+) -> Result<String, String> {
+    let mut cmd = Command::new(adb);
+    cmd.args(["-s", serial, "install", "-r", "--user", "0"])
+        .arg(local)
+        .stdin(Stdio::null());
+    let (ok, out, err) =
+        output_with_timeout(&mut cmd, "adb install", Duration::from_secs(900))?;
+    let stdout = String::from_utf8_lossy(&out).trim().to_string();
+    let stderr = String::from_utf8_lossy(&err).trim().to_string();
+    if !ok || !stdout.contains("Success") {
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if msg.is_empty() {
+            "adb install 失败".to_string()
+        } else {
+            msg
+        });
+    }
+    Ok(stdout)
 }
 
 /// install-existing 报「这个包不存在」的几种写法。
@@ -897,4 +998,5 @@ esac
         assert!(err.contains("出错了"), "{err}");
     }
 }
+
 

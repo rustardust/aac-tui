@@ -35,12 +35,13 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 - 默认表单：内置清单 + `~/.config/aac-tui/forms/*.txt`
 - 备份 / 失败现场：`$XDG_STATE_HOME/aac-tui/{backups,captures}`（默认 `~/.local/state`）
 - 记录：`$XDG_STATE_HOME/aac-tui/journal.jsonl`
+- 卸载前的安装包备份：`$XDG_STATE_HOME/aac-tui/apks/<序列号>/<包名>.apk`
 
 环境变量：`AAC_ENGINE`（引擎目录）、`AAC_PYTHON`、`AAC_ADB`、`AAC_JOURNAL`；
 `--repo` 是 `--engine` 的别名。`AAC_STEP_TIMEOUT` 是单步硬上限（秒，默认 2700 = 45 分钟，
 0 关闭）；单次 adb 调用超过 120 秒会被终止。
 
-界面：`1` 流程 · `2` 前台 · `3` 包筛选 · `4` 发现 · `5` 用户包 · `6` 记录，`Tab` 切换，`?` 看快捷键，
+界面：`1` 流程 · `2` 前台 · `3` 包筛选 · `4` 发现 · `5` 用户包 · `6` 装 APK · `7` 记录，`Tab` 切换，`?` 看快捷键，
 `F5` 重启 adb，`Esc` 中止当前步骤 / 停止批量，记录页 `M` 导出纯文本回执
 （`receipts/<机型> <序列号>.txt`，含机型、每一步做了什么、停用/启用/卸载清单），
 不开界面时用 `aac-tui --receipt` 直接重写回执；`aac-tui --labels` 打印当前设备的
@@ -71,9 +72,19 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 包更新过（APK 路径变了）会自动重读。想连系统应用一起解析，跑 `aac-tui --labels`
 （打印「应用名<TAB>包名」，同时写进缓存）。
 
-「恢复」先跑 `cmd package install-existing`；预装包（`/product/preinstall/<产品名>/*.apk`，
-很多国内预装 App 都是这种）在这一代系统上不进 PackageManager，卸载后 `install-existing`
-会报 `NameNotFoundException`，程序会自动回预装目录用原 APK `pm install -r` 重装一次。
+「恢复」的顺序：先 `cmd package install-existing`；失败就找**本地备份**
+（`~/.local/state/aac-tui/apks/<序列号>/<包名>.apk`，卸载前自动 pull 下来的），
+有就直接 `adb install -r` 装回原版本；再不行才回预装目录
+（`/product/preinstall/<产品名>/*.apk`，很多国内预装 App 都是这种，卸载后
+`install-existing` 会报 `NameNotFoundException`）用原 APK `pm install -r` 重装。
+
+卸载前一定会先把安装包 `adb pull` 到上面那个目录；备份失败就不卸载（宁可不动，
+也别再出现「删了就回不来」）。自己装的应用（商店/APK 安装、`pm list packages -3`
+里的非 preinstall 项）卸载后机器上没有副本，本地这份备份就是唯一退路。
+
+「装 APK」页（`6`）列三类文件：本机备份目录、`~/Downloads`、`~/桌面`，
+`Enter` 直接 `adb install -r`，`/` 搜索，`r` 重扫。装成功后会把 APK 收进备份目录，
+以后卸载/回滚可以直接用。
 选设备 / 刷新包列表时自动检测一次；包筛选页或发现页按 `t` 可重测，
 检测完会自动跳到「发现」页、只列出这些包；发现页按 `y` 在
 「全部 → 出厂停用 → 用户停用」之间循环。
