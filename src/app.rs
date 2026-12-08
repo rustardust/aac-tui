@@ -273,7 +273,8 @@ pub enum ConfirmAction {
     Chain(usize),
     Bulk(Vec<(String, BulkAction)>, String),
     Rollback(Vec<(String, BulkAction)>),
-    DiscoverAction { pkg: String, note: String, action: BulkAction },
+    /// `to_form`：执行完是否顺带把包写进用户表单。发现页默认不写，按 a 才写。
+    DiscoverAction { pkg: String, note: String, action: BulkAction, to_form: bool },
     PkgAction { pkg: String, action: PkgAction, stage: String },
     Quit,
 }
@@ -1652,22 +1653,25 @@ impl App {
             return;
         }
         let note = self.discover_notes(idx);
-        let mut lines = vec![
-            format!("{pkg} 还不在表单里。"),
-            "确认后会先写入用户表单（custom.txt），再执行操作。".to_string(),
+        let lines = vec![
+            format!("说明：{note}"),
             String::new(),
             match action {
-                BulkAction::Disable => "会执行 pm disable-user --user 0；记录写入 journal，可回滚。".to_string(),
-                BulkAction::Enable => "会执行 pm enable；同样写入 journal。".to_string(),
-                BulkAction::Restore => "会执行 cmd package install-existing。".to_string(),
-            },
-            "按 y 确认，Esc 取消。".to_string(),
+                BulkAction::Disable => {
+                    "y = 只停用这一次（pm disable-user），不写表单；记录写入 journal，可回滚。"
+                }
+                BulkAction::Enable => "y = 只启用这一次（pm enable），不写表单；记录写入 journal。",
+                BulkAction::Restore => "y = 只恢复这一次（install-existing），不写表单。",
+            }
+            .to_string(),
+            "a = 顺带加入表单（custom.txt），以后能在「包筛选」里批量处理。".to_string(),
+            String::new(),
+            "y / Enter 直接执行 · a 执行并加入表单 · Esc 取消".to_string(),
         ];
-        lines.insert(3, format!("说明：{note}"));
         self.modal = Some(Modal::Confirm {
-            title: format!("{}「{}」并加入表单？", action.label(), pkg),
+            title: format!("{}「{}」？", action.label(), pkg),
             lines,
-            action: ConfirmAction::DiscoverAction { pkg, note, action },
+            action: ConfirmAction::DiscoverAction { pkg, note, action, to_form: false },
         });
     }
 
@@ -1724,7 +1728,8 @@ impl App {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("receipts");
-        match journal::export_receipt(&dir, &serial, &self.journal.entries) {
+        let device = self.device_desc();
+        match journal::export_receipt(&dir, &serial, &device, &self.journal.entries) {
             Ok(path) => {
                 self.log(format!("回执已导出：{}", path.display()));
                 let name = path
@@ -1750,8 +1755,19 @@ impl App {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("receipts");
-        if let Err(e) = journal::export_receipt(&dir, &serial, &self.journal.entries) {
+        let device = self.device_desc();
+        if let Err(e) = journal::export_receipt(&dir, &serial, &device, &self.journal.entries) {
             self.log(format!("自动更新回执失败：{e}"));
+        }
+    }
+
+    /// 回执抬头用的机型描述：品牌 型号（Android 版本）。
+    fn device_desc(&self) -> String {
+        match &self.info {
+            Some(i) if !i.model.is_empty() => {
+                format!("{} {}（Android {}）", i.brand, i.model, i.android)
+            }
+            _ => self.serial.clone().unwrap_or_default(),
         }
     }
 
@@ -1788,6 +1804,18 @@ impl App {
             Modal::Confirm { title, lines, action } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.execute(action);
+                    None
+                }
+                // 发现页的确认框多给一个选项：执行完顺手把包写进用户表单。
+                KeyCode::Char('a') if matches!(action, ConfirmAction::DiscoverAction { .. }) => {
+                    if let ConfirmAction::DiscoverAction { pkg, note, action, .. } = action {
+                        self.execute(ConfirmAction::DiscoverAction {
+                            pkg,
+                            note,
+                            action,
+                            to_form: true,
+                        });
+                    }
                     None
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => None,
@@ -2326,14 +2354,19 @@ impl App {
                 self.log(format!("▶ {} · {}", action.label(), pkg));
                 self.status = format!("{}中… {pkg}", action.label());
             }
-            ConfirmAction::DiscoverAction { pkg, note, action } => {
-                let status = match action {
-                    BulkAction::Disable => PkgStatus::Enabled,
-                    BulkAction::Enable => PkgStatus::Disabled,
-                    BulkAction::Restore => PkgStatus::Missing,
-                };
-                self.add_pkg_to_form(&pkg, &note, status);
-                self.discover.items.retain(|d| d.pkg != pkg);
+            ConfirmAction::DiscoverAction { pkg, note, action, to_form } => {
+                if to_form {
+                    let status = match action {
+                        BulkAction::Disable => PkgStatus::Enabled,
+                        BulkAction::Enable => PkgStatus::Disabled,
+                        BulkAction::Restore => PkgStatus::Missing,
+                    };
+                    self.add_pkg_to_form(&pkg, &note, status);
+                    self.discover.items.retain(|d| d.pkg != pkg);
+                } else if let Some(item) = self.discover.items.iter_mut().find(|d| d.pkg == pkg) {
+                    // 不进表单：就地更新这一行，免得还要重扫全机。
+                    item.disabled = action == BulkAction::Disable;
+                }
                 self.clamp_discover_sel();
                 self.start_bulk(vec![(pkg, action)], "发现".to_string());
             }
@@ -2565,14 +2598,38 @@ fn journal_path(arg: Option<String>) -> Result<PathBuf, String> {
     }
 }
 
-fn print_help() {
-    println!(
+/// `--receipt`：不开界面，给记录里出现过的每台设备都重写一份纯文本回执。
+fn export_receipts(adb_bin: &str, journal_path: &Path) -> Result<(), String> {
+    let entries = journal::load(journal_path);
+    if entries.is_empty() {
+        return Err(format!("{} 里还没有记录", journal_path.display()));
+    }
+    let dir = journal_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("receipts");
+    let mut serials: Vec<String> = Vec::new();
+    for e in &entries {
+        if !serials.contains(&e.serial) {
+            serials.push(e.serial.clone());
+        }
+    }
+    for serial in serials {
+        let device = adb::device_desc(adb_bin, &serial);
+        let path = journal::export_receipt(&dir, &serial, &device, &entries)?;
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
+fn print_help() {    println!(
         "aac-tui —— 跑「肉呆去广告」流程 + 按表单筛选/停用包 + 可回滚记录
 
 用法：
   aac-tui [--engine <引擎目录>] [--form <表单文件>]
           [--python <解释器>] [--adb <adb 路径>] [--journal <记录文件>]
   aac-tui --setup        创建内置 venv 并安装 uiautomator2（首次使用跑一次）
+  aac-tui --receipt      不开界面，直接把记录导出成纯文本回执（receipts/<序列号>.txt）
   aac-tui --version      版本号与内嵌引擎摘要
 
   引擎：默认用编译期内嵌的 android-ad-cleaner（首次运行解包到
@@ -2582,7 +2639,7 @@ fn print_help() {
   默认记录：~/.local/state/aac-tui/journal.jsonl
 
 界面：1 流程 · 2 前台 · 3 包筛选 · 4 发现 · 5 记录，Tab 切换，? 看快捷键。
-      F5 重启 adb；记录页 M 导出 Markdown 回执。"
+      F5 重启 adb；记录页 M 导出纯文本回执（含机型、步骤、停用/卸载清单）。"
     );
 }
 
@@ -2592,6 +2649,7 @@ pub fn run() -> Result<(), String> {
     let (mut engine_arg, mut py_arg, mut adb_arg, mut journal_arg, mut form_arg) =
         (None, None, None, None, None);
     let mut setup_mode = false;
+    let mut receipt_mode = false;
     while i < args.len() {
         let need = |i: usize| -> Result<String, String> {
             args.get(i + 1).cloned().ok_or_else(|| format!("{} 需要参数", args[i]))
@@ -2602,6 +2660,7 @@ pub fn run() -> Result<(), String> {
                 i += 1;
             }
             "--setup" => setup_mode = true,
+            "--receipt" | "--export-receipt" => receipt_mode = true,
             "--python" => {
                 py_arg = Some(need(i)?);
                 i += 1;
@@ -2634,7 +2693,6 @@ pub fn run() -> Result<(), String> {
     if setup_mode {
         return setup(py_arg, engine_arg);
     }
-
     let engine_dir = resolve_engine(engine_arg)?;
     let backups_dir = bundle::backups_dir()?;
     let captures_dir = bundle::captures_dir()?;
@@ -2644,6 +2702,10 @@ pub fn run() -> Result<(), String> {
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "adb".to_string());
     let journal_path = journal_path(journal_arg)?;
+
+    if receipt_mode {
+        return export_receipts(&adb_bin, &journal_path);
+    }
 
     let (base, base_label) = match form_arg {
         Some(path) => {

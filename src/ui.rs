@@ -117,7 +117,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             "Space 选 · o 操作 · d 停用 · e 启用 · f 筛选 · Esc 停止批量 · l 表单 · F5 刷新"
         }
         Tab::Journal => "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · R 重载 · ? 帮助",
-        Tab::Discover => "o 操作 · i 加入表单 · d/e · Enter 详情 · / 搜索 · Esc 停止 · r 重扫",
+        Tab::Discover => "o 操作 · d/e 直接停用启用 · a 顺带加表单 · i 加表单 · Enter 详情 · / 搜索 · r 重扫",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
@@ -870,8 +870,9 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
                 Line::raw("  / 搜索包名 · x 显示全部表外包 · r 重新扫描"),
-                Line::raw("  i 加入表单并勾选 · o 操作 · d 停用 · e 启用 · Enter 详情"),
-                Line::raw("  停用/启用前会先写入用户表单，再记 journal"),
+                Line::raw("  d 停用 / e 启用（不写表单，确认时按 a 可顺便加入）"),
+                Line::raw("  i 加入表单并勾选 · o 操作 · Enter 详情"),
+                Line::raw("  停用/启用都记 journal，可在「记录」页回滚"),
                 Line::raw(""),
                 Line::styled(
                     "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚。",

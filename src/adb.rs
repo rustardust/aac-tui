@@ -567,6 +567,30 @@ pub const NEVER: &[&str] = &[
     "com.oplus.appdetail",
 ];
 
+/// 机型描述：`品牌 型号（Android 版本）`。读不到就退回序列号。
+pub fn device_desc(adb: &str, serial: &str) -> String {
+    let get = |prop: &str| {
+        shell(adb, serial, &format!("getprop {prop}"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let brand = get("ro.product.brand");
+    let model = get("ro.product.model");
+    let android = get("ro.build.version.release");
+    let name = match (brand.is_empty(), model.is_empty()) {
+        (false, false) => format!("{brand} {model}"),
+        (true, false) => model,
+        (false, true) => brand,
+        _ => String::new(),
+    };
+    match (name.is_empty(), android.is_empty()) {
+        (false, false) => format!("{name}（Android {android}）"),
+        (false, true) => name,
+        (true, false) => format!("Android {android}"),
+        _ => serial.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
