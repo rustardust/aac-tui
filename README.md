@@ -48,6 +48,15 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 发现页的 `d`/`e` 默认只做这一次停用/启用，**不会**把包写进表单；确认框里按 `a`
 才会顺带加入表单，想加进表单又不动手机就直接按 `i`。
 
+流程页固定 7 步（check / backup / recipe / chan-scan / chan-off / quickapp /
+quickapp off）。`F` 连跑时，用不上的步骤会标 `⊘` 并自动跳过：机型没有脚本就跳过
+`recipe`，还没生成 `channels.tsv` 就跳过 `chan-off`；其它步骤失败才停。
+想强跑被跳过的步骤用 `Shift+Enter`。
+
+原第 8 步「收尾 finish」（把「插电常亮」改回原值、回 HOME、提醒关开发者模式）与
+第 9 步「关闭开发者模式 dev-off」已从流程里拿掉：前者由引擎在 `recipe` 结束时自行处理，
+后者移到「记录」页按 `v` 执行（关完 adb 会断开，需要重新打开 USB 调试）。
+
 引擎子进程只拿到本程序显式设置的环境变量（`AAC_BACKUPS`、`AAC_CAPTURES` 等），
 shell 里残留的 `AAC_*`（例如开发用的 `AAC_HOST`）不会透传进去。
 

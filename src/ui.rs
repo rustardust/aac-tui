@@ -110,13 +110,15 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     };
     let hint = match app.tab {
         Tab::Flow => {
-            "Enter 执行 · F 连跑 · Esc 中止 · p 清单 · PgUp/PgDn 日志 · F5 刷新 adb · q 退出"
+            "Enter 执行 · F 连跑（用不上的步骤自动跳过） · Esc 中止 · p 清单 · PgUp/PgDn 日志 · F5 刷新 adb · q 退出"
         }
         Tab::Foreground => "d 停用 · u 卸载 · o/Enter 菜单 · r 重读 · F5 刷新 adb",
         Tab::Packages => {
             "Space 选 · o 操作 · d 停用 · e 启用 · f 筛选 · Esc 停止批量 · l 表单 · F5 刷新"
         }
-        Tab::Journal => "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · R 重载 · ? 帮助",
+        Tab::Journal => {
+            "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · v 关开发者模式 · R 重载 · ? 帮助"
+        }
         Tab::Discover => "o 操作 · d/e 直接停用启用 · a 顺带加表单 · i 加表单 · Enter 详情 · / 搜索 · r 重扫",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
@@ -204,13 +206,20 @@ fn draw_steps(f: &mut Frame, area: Rect, app: &mut App) {
 
     let parts = Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).split(inner);
 
+    // 先算好每一步对这台设备是否用不上，避免在迭代里借用整个 app。
+    let skips: Vec<Option<String>> = (0..app.flow.steps.len())
+        .map(|i| app.step_skip(i))
+        .collect();
     let items: Vec<ListItem> = app
         .flow
         .steps
         .iter()
         .enumerate()
         .map(|(i, step)| {
+            let skip = skips.get(i).cloned().flatten();
             let (icon, color) = match step.state {
+                StepState::Skipped => ("⊘", DIM),
+                StepState::Pending if skip.is_some() => ("⊘", DIM),
                 StepState::Pending => ("○", DIM),
                 StepState::Running => (spinner(app.tick), WARN),
                 StepState::Ok => ("✔", OK),
@@ -221,11 +230,15 @@ fn draw_steps(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 Span::raw("")
             };
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(icon, Style::default().fg(color)),
                 Span::raw(format!(" {}. {}", i + 1, step.title)),
                 risk,
-            ]))
+            ];
+            if skip.is_some() && matches!(step.state, StepState::Pending | StepState::Skipped) {
+                spans.push(Span::styled(" 跳过", Style::default().fg(DIM)));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -249,11 +262,15 @@ fn draw_steps(f: &mut Frame, area: Rect, app: &mut App) {
     let inner_cmd = cmd_block.inner(parts[1]);
     f.render_widget(cmd_block, parts[1]);
     let mut lines = vec![Line::raw(cmd)];
-    if let Some(s) = step {
-        if s.args.contains(&"$CHAN") && app.flow.chan_path.is_empty() {
+    if let Some(skip) = app.step_skip(app.flow.sel) {
+        lines.push(Line::from(Span::styled(
+            format!("⊘ {skip}"),
+            Style::default().fg(WARN),
+        )));
+        if step.is_some_and(|s| s.args.contains(&"$CHAN")) {
             lines.push(Line::from(Span::styled(
-                "channels.tsv 未指定：先按 p 填路径（chan-scan 会生成）",
-                Style::default().fg(WARN),
+                "按 p 填路径（chan-scan 会生成 channels.tsv）",
+                Style::default().fg(DIM),
             )));
         }
     }
@@ -844,8 +861,9 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw(""),
                 Line::styled("流程", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  Enter             执行选中步骤（改手机前会确认）"),
+                Line::raw("  Shift+Enter       强制跑被标「跳过」的步骤（例如确认有脚本时）"),
                 Line::raw("  单步超时          默认 45 分钟，AAC_STEP_TIMEOUT=秒 可改，0 关闭"),
-                Line::raw("  F                 从选中步骤起连续跑完（一次确认）"),
+                Line::raw("  F                 从选中步骤起连续跑完；没有脚本/没清单的步骤自动跳过"),
                 Line::raw("  p                 指定 chan-off 用的 channels.tsv"),
                 Line::raw("  PgUp/PgDn/Home/End 翻输出        s 重读设备状态"),
                 Line::raw(""),
@@ -862,7 +880,8 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw(""),
                 Line::styled("记录", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  Space 勾选记录 · a 勾选全部可回滚 · r 回滚"),
-                Line::raw("  M 导出 Markdown 回执（含步骤/操作/包名/结果）"),
+                Line::raw("  M 导出纯文本回执（机型/每步做了什么/停用启用卸载清单）"),
+                Line::raw("  v 关闭开发者模式（手机用完后跑；adb 会断开）"),
                 Line::raw("  g 显示记录文件路径 · R 重新加载"),
                 Line::raw(""),
                 Line::styled(

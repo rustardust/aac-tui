@@ -85,6 +85,8 @@ impl PkgAction {
 pub enum JobKind {
     Flow(usize),
     Status,
+    /// 记录页的「关闭开发者模式」：不属于流程步骤，跑完 adb 会断。
+    DevOff,
 }
 
 pub enum Msg {
@@ -201,6 +203,7 @@ pub fn spawn_stream(
     let label = match &kind {
         JobKind::Flow(_) => "AAC 流程".to_string(),
         JobKind::Status => "读取设备状态".to_string(),
+        JobKind::DevOff => "关闭开发者模式".to_string(),
     };
     thread::spawn(move || loop {
         let status = match monitor_child.lock() {

@@ -108,6 +108,8 @@ pub enum StepState {
     Running,
     Ok,
     Failed,
+    /// 这台设备用不上这一步（例如机型没有脚本、还没生成 channels.tsv）。
+    Skipped,
 }
 
 pub struct FlowStep {
@@ -275,6 +277,8 @@ pub enum ConfirmAction {
     Rollback(Vec<(String, BulkAction)>),
     /// `to_form`：执行完是否顺带把包写进用户表单。发现页默认不写，按 a 才写。
     DiscoverAction { pkg: String, note: String, action: BulkAction, to_form: bool },
+    /// 记录页：关掉开发者模式（会让 adb 断开）。
+    DevOff,
     PkgAction { pkg: String, action: PkgAction, stage: String },
     Quit,
 }
@@ -357,6 +361,8 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pub tick: u64,
+    /// 当前按键是否带着 Shift（流程页用来区分 Enter 与 Shift+Enter）。
+    pub shift_held: bool,
 }
 
 impl App {
@@ -384,6 +390,7 @@ impl App {
             .collect();
 
         let mut app = App {
+            shift_held: false,
             engine_dir,
             backups_dir,
             captures_dir,
@@ -643,6 +650,21 @@ impl App {
                             self.log(format!("—— 失败（退出码 {code}）：{title}"));
                             self.status = format!("{title} 失败，退出码 {code}，看输出");
                         }
+                    }
+                    JobKind::DevOff => {
+                        for line in output.lines().rev().take(6).collect::<Vec<_>>().iter().rev() {
+                            if !line.trim().is_empty() {
+                                self.log(format!("dev-off：{line}"));
+                            }
+                        }
+                        if code == 0 {
+                            self.status = "开发者模式已关闭（手机上的 USB 调试随之关掉）".to_string();
+                            self.log("—— 开发者模式已关闭；要再连 adb 需在手机上重新打开 USB 调试");
+                        } else {
+                            self.status = format!("关闭开发者模式失败，退出码 {code}");
+                            self.log(format!("—— 关闭开发者模式失败（退出码 {code}）"));
+                        }
+                        self.refresh_devices();
                     }
                     JobKind::Status => {
                         if code == 0 {
@@ -947,6 +969,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        self.shift_held = key.modifiers.contains(KeyModifiers::SHIFT);
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.request_quit();
             return;
@@ -1156,7 +1179,10 @@ impl App {
                     self.flow.sel += 1;
                 }
             }
-            KeyCode::Enter => self.ask_flow(self.flow.sel),
+            KeyCode::Enter => {
+                let force = self.shift_held;
+                self.ask_flow(self.flow.sel, force)
+            }
             KeyCode::Char('F') => self.ask_chain(self.flow.sel),
             KeyCode::Char('p') => {
                 self.modal = Some(Modal::Input {
@@ -1714,7 +1740,69 @@ impl App {
                 self.status = format!("记录文件：{}", self.journal_path.display());
             }
             KeyCode::Char('M') => self.export_receipt(),
+            KeyCode::Char('v') => self.ask_dev_off(),
             _ => {}
+        }
+    }
+
+    /// 记录页：关掉开发者模式（adb 会断开，需要重新打开 USB 调试才能再连）。
+    fn ask_dev_off(&mut self) {
+        if self.busy() {
+            self.status = "有任务在跑，等它结束".to_string();
+            return;
+        }
+        if self.serial.is_none() {
+            self.status = "先选设备".to_string();
+            return;
+        }
+        self.modal = Some(Modal::Confirm {
+            title: "关闭开发者模式？".to_string(),
+            lines: vec![
+                format!(
+                    "将运行：{} tool/run.py -s {} dev-off --yes",
+                    self.python,
+                    self.serial.clone().unwrap_or_default()
+                ),
+                String::new(),
+                "关闭后 adb 会断开，本程序要等你重新打开「USB 调试」才能继续操作。".to_string(),
+                "一般流程跑完、手机不再需要连电脑时才关。".to_string(),
+                String::new(),
+                "按 y 确认，Esc 取消。".to_string(),
+            ],
+            action: ConfirmAction::DevOff,
+        });
+    }
+
+    fn start_dev_off(&mut self) {
+        let Some(serial) = self.serial.clone() else {
+            self.status = "先选设备".to_string();
+            return;
+        };
+        let cmd = vec![
+            "tool/run.py".to_string(),
+            "-s".to_string(),
+            serial,
+            "dev-off".to_string(),
+            "--yes".to_string(),
+        ];
+        match engine::spawn_stream(
+            JobKind::DevOff,
+            &self.python,
+            cmd,
+            Some(self.engine_dir.clone()),
+            self.engine_envs(),
+            self.tx.clone(),
+        ) {
+            Ok(run) => {
+                self.running = Some(run);
+                self.active_kind = Some(JobKind::DevOff);
+                self.status = "正在关闭开发者模式…".to_string();
+                self.log("▶ dev-off --yes（关闭后 adb 会断开）");
+            }
+            Err(e) => {
+                self.status = e.clone();
+                self.log(format!("无法启动：{e}"));
+            }
         }
     }
 
@@ -1988,7 +2076,7 @@ impl App {
         self.refresh_packages();
     }
 
-    fn ask_flow(&mut self, idx: usize) {
+    fn ask_flow(&mut self, idx: usize, force: bool) {
         if self.busy() {
             self.status = "有任务在跑，等它结束".to_string();
             return;
@@ -1997,6 +2085,13 @@ impl App {
         if self.serial.is_none() {
             self.status = "先选设备".to_string();
             return;
+        }
+        // 用不上的步骤默认不跑；确实要试可以用 Shift+Enter。
+        if !force {
+            if let Some(reason) = self.step_skip(idx) {
+                self.status = format!("{reason}（Shift+Enter 仍可强制执行）");
+                return;
+            }
         }
         if step.args.contains(&"$CHAN") && self.flow.chan_path.trim().is_empty() {
             self.status = "先按 p 指定 channels.tsv（chan-scan 会生成）".to_string();
@@ -2034,17 +2129,16 @@ impl App {
         }
         let mut lines = vec![format!("从第 {} 步开始，按顺序跑到最后：", idx + 1)];
         for (i, step) in self.flow.steps.iter().enumerate().skip(idx) {
-            let note = if step.args.contains(&"$CHAN") && self.flow.chan_path.trim().is_empty() {
-                " [跳过：没有 channels.tsv]"
-            } else if step.mutating {
-                " [改]"
-            } else {
-                ""
+            let note = match self.step_skip(i) {
+                Some(_) => " [跳过：这台设备用不上]",
+                None if step.mutating => " [改]",
+                None => "",
             };
             lines.push(format!("  {}. {}{}", i + 1, step.title, note));
         }
         lines.push(String::new());
-        lines.push("中途某步失败会自动停下；停用/启用记录照常写 journal。".to_string());
+        lines.push("没有机型脚本/没有 channels.tsv 的步骤会自动跳过；其它步骤失败才停。".to_string());
+        lines.push("停用/启用记录照常写 journal。".to_string());
         lines.push("按 y 开始，Esc 取消。".to_string());
         self.modal = Some(Modal::Confirm {
             title: "连续跑完整流程？".to_string(),
@@ -2062,11 +2156,10 @@ impl App {
         }
         let mut next = None;
         for i in (done_idx + 1)..self.flow.steps.len() {
-            let step = &self.flow.steps[i];
-            let title = step.title;
-            let needs_chan = step.args.contains(&"$CHAN");
-            if needs_chan && self.flow.chan_path.trim().is_empty() {
-                self.log(format!("—— 跳过：{title}（没有 channels.tsv）"));
+            if let Some(reason) = self.step_skip(i) {
+                let title = self.flow.steps[i].title;
+                self.flow.steps[i].state = StepState::Skipped;
+                self.log(format!("—— 跳过：{title}（{reason}）"));
                 continue;
             }
             next = Some(i);
@@ -2083,6 +2176,26 @@ impl App {
                 self.log("—— 全流程结束");
             }
         }
+    }
+
+    /// 这一步对当前设备是否用不上：返回原因（用不上）或 None（照常跑）。
+    /// 连跑时这种步骤直接跳过，不算失败。
+    pub fn step_skip(&self, idx: usize) -> Option<String> {
+        let step = self.flow.steps.get(idx)?;
+        if step.args.contains(&"$CHAN") && self.flow.chan_path.trim().is_empty() {
+            return Some("还没有 channels.tsv（先跑到 chan-scan 或按 p 指定）".to_string());
+        }
+        if step.args.first() == Some(&"recipe") {
+            if let Some(info) = &self.info {
+                if info.recipe.is_none() {
+                    return Some(format!(
+                        "{} {} 没有机型脚本，这一步跳过",
+                        info.brand, info.model
+                    ));
+                }
+            }
+        }
+        None
     }
 
     pub fn preview_command(&self, idx: usize) -> String {
@@ -2377,6 +2490,7 @@ impl App {
                 self.clamp_discover_sel();
                 self.start_bulk(vec![(pkg, action)], "发现".to_string());
             }
+            ConfirmAction::DevOff => self.start_dev_off(),
             ConfirmAction::Quit => {
                 if let Some(r) = &self.running {
                     r.kill();
@@ -2461,8 +2575,6 @@ fn build_steps() -> Vec<FlowStep> {
         s("关闭通知渠道 chan-off", &["chan-off", "$CHAN"], true),
         s("快应用检测 quickapp", &["quickapp"], false),
         s("关闭快应用 quickapp off", &["quickapp", "off"], true),
-        s("收尾 finish", &["finish"], true),
-        s("关闭开发者模式 dev-off", &["dev-off", "--yes"], true),
     ]
 }
 
