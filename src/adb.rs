@@ -202,6 +202,21 @@ pub struct PackageEntry {
     pub disabled: bool,
 }
 
+/// 厂商预装的「用户应用」：APK 在 `/product/preinstall/<产品名>/` 这类目录里，
+/// 首次开机当普通应用装上（因此不在 `pm list packages -s` 里，但在 `-3` 里）。
+pub fn list_preinstall(adb: &str, serial: &str) -> Result<Vec<String>, String> {
+    let out = shell(adb, serial, "pm list packages -f --user 0")?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("package:")?;
+            let (path, pkg) = rest.rsplit_once('=')?;
+            path.contains("/preinstall/").then(|| pkg.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
 /// 全机包列表（带 APK 路径），用于「发现」页扫表外包。
 /// 用户自己装的包（第三方）：`pm list packages -3`，不含系统应用和厂商预装。
 pub fn list_third_party(adb: &str, serial: &str) -> Result<Vec<String>, String> {

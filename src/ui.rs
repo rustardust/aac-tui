@@ -50,8 +50,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Line::from(" 2 前台 "),
         Line::from(" 3 包筛选 "),
         Line::from(" 4 发现 "),
-        Line::from(" 5 记录 "),
-        Line::from(" 6 用户包 "),
+        Line::from(" 5 用户包 "),
+        Line::from(" 6 记录 "),
     ])
     .select(app.tab.index())
     .style(Style::default().fg(DIM))
@@ -122,7 +122,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · v 关开发者模式 · R 重载 · ? 帮助"
         }
         Tab::Discover => "o 操作 · d/e 停用启用 · y 全部/出厂停用/用户停用 · Esc 回全部 · t 重测 · a 加表单 · i 加表单 · Enter 详情 · / 搜索",
-        Tab::UserPkgs => "y 预装/手动安装 · d 停用 · e 启用 · o/Enter 菜单 · / 搜索 · r 重读 · F5 刷新 adb",
+        Tab::UserPkgs => "y 厂商预装/手动安装 · d 停用 · e 启用 · o/Enter 菜单 · / 搜索 · r 重读 · F5 刷新 adb",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
@@ -507,7 +507,7 @@ fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
         .border_style(Style::default().fg(Color::Indexed(240)))
         .title(Span::styled(
             format!(
-                " 用户包：只看 {} · 预装/系统 {pre} · 手动安装 {man} · 已停用 {off}{query} ",
+                " 用户包：只看 {} · 厂商预装 {pre} · 手动安装 {man} · 已停用 {off}{query} ",
                 app.userpk.only.label()
             ),
             Style::default().fg(ACCENT),
@@ -539,7 +539,7 @@ fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
             };
             Row::new(vec![
                 Cell::from(item.pkg.clone()),
-                Cell::from(if item.manual { "手动安装" } else { "预装/系统" })
+                Cell::from(if item.manual { "手动安装" } else { "厂商预装" })
                     .style(Style::default().fg(DIM)),
                 Cell::from(Span::styled(text, style)),
             ])
@@ -990,10 +990,10 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  停用/启用都记 journal，可在「记录」页回滚"),
                 Line::raw(""),
                 Line::styled(
-                    "用户包（全机已安装的包，按来源分）",
+                    "用户包（不含系统应用，只分厂商预装和自己手动装的）",
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
-                Line::raw("  y                 切换：预装/系统 ↔ 自己手动装的"),
+                Line::raw("  y                 切换：厂商预装的用户应用 ↔ 自己手动装的"),
                 Line::raw("  d 停用 · e 启用 · o 或 Enter 菜单（卸载/卸载锁定/详情）"),
                 Line::raw("  / 搜索包名 · r 重读 · 这里只是列出，不改「包筛选」的表单"),
                 Line::raw(""),

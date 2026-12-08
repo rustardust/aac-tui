@@ -94,6 +94,7 @@ pub enum Msg {
         installed: Vec<String>,
         disabled: Vec<String>,
         third_party: Vec<String>,
+        preinstall: Vec<String>,
     },
     DiscoverData(Vec<adb::PackageEntry>),
     FactoryDisabled {
@@ -240,11 +241,13 @@ pub fn spawn_pkg_query(adb_bin: String, serial: String, tx: Sender<Msg>) {
         let installed = adb::list_packages(&adb_bin, &serial, false);
         let disabled = adb::list_packages(&adb_bin, &serial, true);
         let third_party = adb::list_third_party(&adb_bin, &serial);
+        let preinstall = adb::list_preinstall(&adb_bin, &serial);
         match (installed, disabled, third_party) {
             (Ok(installed), Ok(disabled), third) => {
-                // 第三方列表读失败不影响主流程：都算预装，只是分不出「手动安装」。
+                // 这两个列表读失败不影响主流程，只是「用户包」页分不出来源。
                 let third_party = third.unwrap_or_default();
-                let _ = tx.send(Msg::PkgData { installed, disabled, third_party });
+                let preinstall = preinstall.unwrap_or_default();
+                let _ = tx.send(Msg::PkgData { installed, disabled, third_party, preinstall });
             }
             (Err(e), _, _) | (_, Err(e), _) => {
                 let _ = tx.send(Msg::Error(format!("读取包列表失败：{e}")));

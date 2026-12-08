@@ -28,8 +28,8 @@ pub enum Tab {
     Foreground,
     Packages,
     Discover,
-    Journal,
     UserPkgs,
+    Journal,
 }
 
 impl Tab {
@@ -38,9 +38,9 @@ impl Tab {
             Tab::Flow => Tab::Foreground,
             Tab::Foreground => Tab::Packages,
             Tab::Packages => Tab::Discover,
-            Tab::Discover => Tab::Journal,
-            Tab::Journal => Tab::UserPkgs,
-            Tab::UserPkgs => Tab::Flow,
+            Tab::Discover => Tab::UserPkgs,
+            Tab::UserPkgs => Tab::Journal,
+            Tab::Journal => Tab::Flow,
         }
     }
 
@@ -50,8 +50,8 @@ impl Tab {
             Tab::Foreground => Tab::Flow,
             Tab::Packages => Tab::Foreground,
             Tab::Discover => Tab::Packages,
-            Tab::Journal => Tab::Discover,
-            Tab::UserPkgs => Tab::Journal,
+            Tab::UserPkgs => Tab::Discover,
+            Tab::Journal => Tab::UserPkgs,
         }
     }
 
@@ -61,8 +61,8 @@ impl Tab {
             Tab::Foreground => 1,
             Tab::Packages => 2,
             Tab::Discover => 3,
-            Tab::Journal => 4,
-            Tab::UserPkgs => 5,
+            Tab::UserPkgs => 4,
+            Tab::Journal => 5,
         }
     }
 }
@@ -227,7 +227,7 @@ pub enum DiscoverOnly {
     User,
 }
 
-/// 「用户包」页只看哪一类：厂商预装/系统，还是用户自己装的。
+/// 「用户包」页只看哪一类：厂商预装的用户应用，还是用户自己装的。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum UserOnly {
     Preinstall,
@@ -244,7 +244,7 @@ impl UserOnly {
 
     pub fn label(self) -> &'static str {
         match self {
-            UserOnly::Preinstall => "预装/系统",
+            UserOnly::Preinstall => "厂商预装",
             UserOnly::Manual => "手动安装",
         }
     }
@@ -252,7 +252,9 @@ impl UserOnly {
 
 pub struct UserPkg {
     pub pkg: String,
-    /// 来自 `pm list packages -3`：用户自己装的，不是厂商预装/系统应用。
+    /// `true` = 用户自己装的（`pm list packages -3` 且 APK 不在 preinstall 目录）；
+    /// `false` = 厂商预装的用户应用（APK 在 `/product/preinstall/…`）。
+    /// 真正的系统应用（`pm list packages -s`）不进这一页。
     pub manual: bool,
     pub disabled: bool,
 }
@@ -281,7 +283,7 @@ impl UserPkTab {
             .collect()
     }
 
-    /// (预装/系统数, 手动安装数, 其中已停用数)
+    /// (厂商预装数, 手动安装数, 其中已停用数)
     pub fn counts(&self) -> (usize, usize, usize) {
         let pre = self.items.iter().filter(|i| !i.manual).count();
         (
@@ -447,6 +449,8 @@ pub struct App {
     pub all_installed: Vec<String>,
     /// 其中用户自己装的（`pm list packages -3`）。
     pub third_party: HashSet<String>,
+    /// 其中厂商预装的用户应用（APK 在 `/product/preinstall/…`）。
+    pub preinstall: HashSet<String>,
     pub all_disabled: HashSet<String>,
     pub modal: Option<Modal>,
     pub running: Option<Running>,
@@ -542,6 +546,7 @@ impl App {
             },
             all_installed: Vec::new(),
             third_party: HashSet::new(),
+            preinstall: HashSet::new(),
             all_disabled: HashSet::new(),
             discover: DiscoverTab {
                 items: Vec::new(),
@@ -916,10 +921,11 @@ impl App {
                     }
                 }
             }
-            Msg::PkgData { installed, disabled, third_party } => {
+            Msg::PkgData { installed, disabled, third_party, preinstall } => {
                 self.all_installed = installed.clone();
                 self.all_disabled = disabled.iter().cloned().collect();
                 self.third_party = third_party.iter().cloned().collect();
+                self.preinstall = preinstall.iter().cloned().collect();
                 let inst: HashSet<&str> = installed.iter().map(|s| s.as_str()).collect();
                 let dis: HashSet<&str> = disabled.iter().map(|s| s.as_str()).collect();
                 for item in &mut self.pkgs.items {
@@ -1210,8 +1216,8 @@ impl App {
             KeyCode::Char('2') => self.goto(Tab::Foreground),
             KeyCode::Char('3') => self.goto(Tab::Packages),
             KeyCode::Char('4') => self.goto(Tab::Discover),
-            KeyCode::Char('5') => self.goto(Tab::Journal),
-            KeyCode::Char('6') => self.goto(Tab::UserPkgs),
+            KeyCode::Char('5') => self.goto(Tab::UserPkgs),
+            KeyCode::Char('6') => self.goto(Tab::Journal),
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::F(5) => self.restart_adb(),
@@ -1500,10 +1506,23 @@ impl App {
         let mut rows: Vec<UserPkg> = self
             .all_installed
             .iter()
-            .map(|p| UserPkg {
-                pkg: p.clone(),
-                manual: self.third_party.contains(p),
-                disabled: self.all_disabled.contains(p),
+            .filter_map(|p| {
+                // 系统应用（SystemUI、设置之类）不属于「用户包」，直接不列。
+                if self.preinstall.contains(p) {
+                    Some(UserPkg {
+                        pkg: p.clone(),
+                        manual: false,
+                        disabled: self.all_disabled.contains(p),
+                    })
+                } else if self.third_party.contains(p) {
+                    Some(UserPkg {
+                        pkg: p.clone(),
+                        manual: true,
+                        disabled: self.all_disabled.contains(p),
+                    })
+                } else {
+                    None
+                }
             })
             .collect();
         rows.sort_by(|a, b| a.pkg.cmp(&b.pkg));
@@ -1544,7 +1563,7 @@ impl App {
                 self.userpk.sel = 0;
                 let (pre, man, _) = self.userpk.counts();
                 self.status = format!(
-                    "只看{}（预装/系统 {pre} 个，手动安装 {man} 个）",
+                    "只看{}（厂商预装 {pre} 个，手动安装 {man} 个）",
                     self.userpk.only.label()
                 );
             }
@@ -1630,7 +1649,7 @@ impl App {
         let status = if item.disabled { PkgStatus::Disabled } else { PkgStatus::Enabled };
         self.modal = Some(Modal::Actions {
             pkg,
-            note: if manual { "手动安装".to_string() } else { "预装/系统".to_string() },
+            note: if manual { "手动安装".to_string() } else { "厂商预装".to_string() },
             system: !manual,
             status,
             sel: 0,
