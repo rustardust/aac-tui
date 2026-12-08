@@ -119,7 +119,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Tab::Journal => {
             "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · v 关开发者模式 · R 重载 · ? 帮助"
         }
-        Tab::Discover => "o 操作 · d/e 直接停用启用 · a 顺带加表单 · i 加表单 · Enter 详情 · / 搜索 · r 重扫",
+        Tab::Discover => "o 操作 · d/e 停用启用 · y 只看出厂停用 · a 顺带加表单 · i 加表单 · Enter 详情 · / 搜索 · r 重扫",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
@@ -506,7 +506,13 @@ fn draw_discover(f: &mut Frame, area: Rect, app: &mut App) {
             d.scanned,
             d.candidate_count(),
             visible.len(),
-            if d.show_all { "（全部表外包）" } else { "" }
+            if d.factory_only {
+                "（只看出厂停用）"
+            } else if d.show_all {
+                "（全部表外包）"
+            } else {
+                ""
+            }
         )
     };
     let block = Block::default()
@@ -903,6 +909,8 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  / 搜索包名 · x 显示全部表外包 · r 重新扫描"),
                 Line::raw("  d 停用 / e 启用（不写表单，确认时按 a 可顺便加入）"),
                 Line::raw("  i 加入表单并勾选 · o 操作 · Enter 详情"),
+                Line::raw("  y 只列出厂停用的包（包筛选页 t 检测完会自动跳到这里）"),
+                Line::raw("  t 重新检测出厂停用的包（逐包 dumpsys，几秒到几十秒）"),
                 Line::raw("  停用/启用都记 journal，可在「记录」页回滚"),
                 Line::raw(""),
                 Line::styled(

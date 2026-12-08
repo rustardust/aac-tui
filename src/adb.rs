@@ -350,7 +350,7 @@ pub fn pkg_state(adb: &str, serial: &str, pkg: &str) -> Result<PkgState, String>
 /// `pm disable-user`（本程序的停用）写的是 3，厂商预置的停用是 2 或 4，
 /// 所以能把「它本来就是这样」和「我们动过」分开。
 pub fn factory_disabled(adb: &str, serial: &str) -> Result<Vec<String>, String> {
-    let out = run(adb, &["-s", serial, "shell", "pm list packages -d"])?;
+    let out = run(adb, &["-s", serial, "shell", "pm list packages --user 0 -d"])?;
     let mut hits: Vec<String> = Vec::new();
     for line in out.lines() {
         let Some(pkg) = line.trim().strip_prefix("package:") else {
@@ -621,7 +621,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("aac-fake-adb-{nanos}"));
         let script = r#"#!/bin/sh
 case "$*" in
-  *"pm list packages -d"*)
+  *"list packages --user 0 -d"*)
     echo "package:com.a" ; echo "package:com.b" ; echo "package:com.c" ;;
   *"dumpsys package com.a"*)
     echo "    User 0: ceDataInode=1 installed=true stopped=false enabled=2" ;;

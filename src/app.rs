@@ -222,6 +222,10 @@ pub struct DiscoverTab {
     pub loaded: bool,
     pub scanning: bool,
     pub scanned: usize,
+    /// 出厂就停用的包名，和 App::factory 同步，用来做「只看这个」筛选。
+    pub factory: HashSet<String>,
+    /// 只显示厂停用的包（包筛选页按 t 检测完会自动打开）。
+    pub factory_only: bool,
 }
 
 impl DiscoverTab {
@@ -229,6 +233,9 @@ impl DiscoverTab {
         let q = self.query.trim().to_lowercase();
         (0..self.items.len())
             .filter(|&i| {
+                if self.factory_only && !self.factory.contains(&self.items[i].pkg) {
+                    return false;
+                }
                 if !q.is_empty() {
                     self.items[i].pkg.to_lowercase().contains(&q)
                 } else if self.show_all {
@@ -434,6 +441,8 @@ impl App {
                 loaded: false,
                 scanning: false,
                 scanned: 0,
+                factory: HashSet::new(),
+                factory_only: false,
             },
             modal: None,
             running: None,
@@ -580,6 +589,7 @@ impl App {
             return;
         }
         self.factory.clear();
+        self.discover.factory.clear();
         self.factory_pending = true;
         self.status = "正在检测出厂就停用的包…".to_string();
         engine::spawn_factory_query(self.adb_bin.clone(), serial, self.tx.clone());
@@ -745,21 +755,27 @@ impl App {
                 self.factory_pending = false;
                 if self.serial.as_deref() == Some(serial.as_str()) {
                     self.factory = list.iter().cloned().collect();
-                    let in_form = self
-                        .pkgs
-                        .items
-                        .iter()
-                        .filter(|i| self.factory.contains(&i.pkg))
-                        .count();
-                    self.status = if list.is_empty() {
-                        "没有检测到出厂就停用的包".to_string()
+                    self.discover.factory = list.iter().cloned().collect();
+                    if list.is_empty() {
+                        self.discover.factory_only = false;
+                        self.status = "没有检测到出厂就停用的包".to_string();
                     } else {
-                        format!(
-                            "出厂就停用的包 {} 个（表单里命中 {} 个），状态列会标「出厂停用」",
-                            list.len(),
-                            in_form
-                        )
-                    };
+                        // 直接切到「发现」页并只显示这些包，省得在表单里翻。
+                        self.discover.show_all = true;
+                        self.discover.factory_only = true;
+                        self.discover.sel = 0;
+                        self.discover.search = false;
+                        self.tab = Tab::Discover;
+                        // 发现页的包列表可能还没扫过，先扫一次，扫完会按 factory_only 过滤。
+                        if self.discover.items.is_empty() && !self.discover.scanning {
+                            self.refresh_discover();
+                        }
+                        self.clamp_discover_sel();
+                        self.status = format!(
+                            "出厂就停用的包 {} 个，已列在「发现」页（x 看全部表外包，y 取消只看）",
+                            list.len()
+                        );
+                    }
                 }
             }
             Msg::PkgData { installed, disabled } => {
@@ -1334,6 +1350,19 @@ impl App {
                     "只显示关键词候选".to_string()
                 };
             }
+            KeyCode::Char('y') => {
+                if self.discover.factory.is_empty() {
+                    self.status = "还没检测过出厂停用的包：去包筛选页按 t".to_string();
+                } else {
+                    self.discover.factory_only = !self.discover.factory_only;
+                    self.discover.sel = 0;
+                    self.status = if self.discover.factory_only {
+                        format!("只显示出厂停用的包（{} 个）", self.discover.factory.len())
+                    } else {
+                        "显示全部表单外包".to_string()
+                    };
+                }
+            }
             KeyCode::Char('i') => self.add_discovered(),
             KeyCode::Char('o') => self.open_discover_action(),
             KeyCode::Enter => self.show_discover_detail(),
@@ -1343,6 +1372,7 @@ impl App {
                 self.discover.loaded = false;
                 self.refresh_discover();
             }
+            KeyCode::Char('t') => self.refresh_factory(),
             _ => {}
         }
     }
