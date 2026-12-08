@@ -228,11 +228,17 @@ pub fn export_receipt(
     Ok(path)
 }
 
-/// (serial, pkg) → 最后一条记录的动作，用来判断“当前到底是停用还是启用”。
-pub fn latest_actions(entries: &[Entry]) -> HashMap<(String, String), String> {
+/// (serial, pkg) → 最后一条**成功**记录的下标，用来判断“当前到底是停用还是启用”，
+/// 也用来判断一条记录还能不能回滚。
+///
+/// 只算成功的记录：失败的回滚尝试（比如 restore 报「预装目录里也没找到 apk」）
+/// 不该把前面那条成功的 uninstall 挤掉，否则失败一次就再也回滚不了了。
+pub fn latest_success(entries: &[Entry]) -> HashMap<(String, String), usize> {
     let mut map = HashMap::new();
-    for e in entries {
-        map.insert((e.serial.clone(), e.pkg.clone()), e.action.clone());
+    for (idx, e) in entries.iter().enumerate() {
+        if e.ok {
+            map.insert((e.serial.clone(), e.pkg.clone()), idx);
+        }
     }
     map
 }
@@ -253,6 +259,32 @@ mod tests {
             now: "已停用".to_string(),
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn failed_rollback_does_not_poison_latest() {
+        let mut uninstall = entry("2026-12-08 10:00:00", "com.a.one");
+        uninstall.action = "uninstall".to_string();
+
+        // 一次失败的恢复：不该顶掉上面那条卸载记录。
+        let mut failed = entry("2026-12-08 10:01:00", "com.a.one");
+        failed.action = "restore".to_string();
+        failed.ok = false;
+
+        let entries = vec![uninstall, failed];
+        let latest = latest_success(&entries);
+        let idx = latest[&("ABC123".to_string(), "com.a.one".to_string())];
+        assert_eq!(idx, 0, "最后一条成功记录应当是那条卸载");
+        assert_eq!(entries[idx].rollback_action(), Some("restore"));
+
+        // 成功的恢复才应该把回滚封掉。
+        let mut ok_restore = entry("2026-12-08 10:02:00", "com.a.one");
+        ok_restore.action = "restore".to_string();
+        let entries2 = vec![entries[0].clone(), entries[1].clone(), ok_restore];
+        let latest2 = latest_success(&entries2);
+        let idx2 = latest2[&("ABC123".to_string(), "com.a.one".to_string())];
+        assert_eq!(idx2, 2);
+        assert_eq!(entries2[idx2].rollback_action(), None);
     }
 
     #[test]

@@ -366,7 +366,8 @@ pub struct JournalTab {
     pub entries: Vec<Entry>,
     pub sel: usize,
     pub checked: HashSet<usize>,
-    pub latest: HashMap<(String, String), String>,
+    /// (序列号, 包名) → 该包最后一条成功记录的下标
+    pub latest: HashMap<(String, String), usize>,
 }
 
 #[derive(Clone)]
@@ -627,7 +628,7 @@ impl App {
 
     fn reload_journal(&mut self) {
         self.journal.entries = journal::load(&self.journal_path);
-        self.journal.latest = journal::latest_actions(&self.journal.entries);
+        self.journal.latest = journal::latest_success(&self.journal.entries);
         self.journal.checked.clear();
         self.journal.sel = 0;
     }
@@ -2922,7 +2923,7 @@ impl App {
                 .journal
                 .latest
                 .get(&(entry.serial.clone(), entry.pkg.clone()))
-                .map(|a| a == &entry.action)
+                .map(|&latest| latest == idx)
                 .unwrap_or(false)
     }
 

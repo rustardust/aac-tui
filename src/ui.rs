@@ -757,16 +757,24 @@ fn draw_journal(f: &mut Frame, area: Rect, app: &mut App) {
         .map(|&idx| {
             let e = &app.journal.entries[idx];
             let checked = app.journal.checked.contains(&idx);
-            let current = app
+            // 只有「该包最后一条成功记录」这一行才显示当前状态，历史行一律「-」。
+            let is_latest = app
                 .journal
                 .latest
                 .get(&(e.serial.clone(), e.pkg.clone()))
-                .map(|a| match a.as_str() {
+                .map(|&latest| latest == idx)
+                .unwrap_or(false);
+            let current = if !is_latest {
+                "-"
+            } else {
+                match e.action.as_str() {
                     "disable" => "停用",
                     "enable" => "启用",
-                    _ => "?",
-                })
-                .unwrap_or("-");
+                    "uninstall" | "uninstall-keep" => "未安装",
+                    "restore" => "已安装",
+                    _ => "-",
+                }
+            };
             let (mark, style) = if e.ok { ("✔", Style::default().fg(OK)) } else { ("✖", Style::default().fg(BAD)) };
             Row::new(vec![
                 Cell::from(if checked { "[x]" } else { "[ ]" }),
