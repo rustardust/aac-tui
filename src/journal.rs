@@ -119,11 +119,13 @@ pub fn export_receipt(
     } else {
         format!("{device}（Android {android}）")
     };
-    let path = dir.join(format!(
-        "{stamp} {} {}.txt",
-        file_safe(device),
+    // 读不到机型（手机没连）时别把序列号写两遍。
+    let base = if device.is_empty() || device == serial {
         file_safe(serial)
-    ));
+    } else {
+        format!("{} {}", file_safe(device), file_safe(serial))
+    };
+    let path = dir.join(format!("{stamp} {base}.txt"));
 
     let mut mine: Vec<&Entry> = entries.iter().filter(|e| e.serial == serial).collect();
     mine.sort_by(|a, b| a.ts.cmp(&b.ts));
@@ -204,19 +206,29 @@ pub fn export_receipt(
     out.push_str("\n  停用/卸载可在「记录」页勾选后一键回滚；本文件每次操作后自动重写。\n");
 
     std::fs::write(&path, out).map_err(|e| format!("写 {}：{e}", path.display()))?;
-    // 这台设备上一版回执（含旧版 .md）删掉，只留最新一份。
+    // 历史回执保留（文件名带时间戳，按名字排序就是按时间排序），
+    // 只给同一台设备设个上限，免得目录无限长；顺带清掉旧版 .md。
+    const KEEP_PER_DEVICE: usize = 30;
     if let Ok(read) = std::fs::read_dir(dir) {
         let tail = format!(" {}.txt", file_safe(serial));
         let md = format!("{}.md", file_safe(serial));
+        let mut mine: Vec<PathBuf> = Vec::new();
         for entry in read.flatten() {
             let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_string();
             if p == path {
                 continue;
             }
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.ends_with(&tail) || fname == md || fname == format!("{}.txt", file_safe(serial)) {
+            if fname == md {
                 let _ = std::fs::remove_file(&p);
+            } else if fname.ends_with(&tail) || fname == format!("{}.txt", file_safe(serial)) {
+                mine.push(p);
             }
+        }
+        mine.sort();
+        let drop = mine.len().saturating_sub(KEEP_PER_DEVICE - 1);
+        for p in mine.into_iter().take(drop) {
+            let _ = std::fs::remove_file(p);
         }
     }
     Ok(path)
