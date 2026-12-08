@@ -203,6 +203,17 @@ pub struct PackageEntry {
 }
 
 /// 全机包列表（带 APK 路径），用于「发现」页扫表外包。
+/// 用户自己装的包（第三方）：`pm list packages -3`，不含系统应用和厂商预装。
+pub fn list_third_party(adb: &str, serial: &str) -> Result<Vec<String>, String> {
+    let out = shell(adb, serial, "pm list packages -3 --user 0")?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("package:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
 pub fn list_packages_full(
     adb: &str,
     serial: &str,

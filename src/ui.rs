@@ -31,6 +31,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Packages => draw_packages(f, chunks[1], app),
         Tab::Journal => draw_journal(f, chunks[1], app),
         Tab::Discover => draw_discover(f, chunks[1], app),
+        Tab::UserPkgs => draw_userpk(f, chunks[1], app),
     }
     draw_footer(f, chunks[2], app);
     if let Some(modal) = &app.modal {
@@ -50,6 +51,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Line::from(" 3 包筛选 "),
         Line::from(" 4 发现 "),
         Line::from(" 5 记录 "),
+        Line::from(" 6 用户包 "),
     ])
     .select(app.tab.index())
     .style(Style::default().fg(DIM))
@@ -120,6 +122,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · v 关开发者模式 · R 重载 · ? 帮助"
         }
         Tab::Discover => "o 操作 · d/e 停用启用 · y 全部/出厂停用/用户停用 · Esc 回全部 · t 重测 · a 加表单 · i 加表单 · Enter 详情 · / 搜索",
+        Tab::UserPkgs => "y 预装/手动安装 · d 停用 · e 启用 · o/Enter 菜单 · / 搜索 · r 重读 · F5 刷新 adb",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
@@ -489,6 +492,77 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &mut App) {
         )
         .highlight_symbol("▶ ");
     let mut state = TableState::default().with_selected(Some(app.pkgs.sel));
+    f.render_stateful_widget(table, inner, &mut state);
+}
+
+fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
+    let (pre, man, off) = app.userpk.counts();
+    let query = if app.userpk.query.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" · 搜索「{}」", app.userpk.query.trim())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(
+            format!(
+                " 用户包：只看 {} · 预装/系统 {pre} · 手动安装 {man} · 已停用 {off}{query} ",
+                app.userpk.only.label()
+            ),
+            Style::default().fg(ACCENT),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let visible = app.userpk.visible();
+    if visible.is_empty() {
+        let text = if app.serial.is_none() {
+            "先选设备（D 重新扫描）。".to_string()
+        } else if !app.userpk.loaded {
+            "正在读取本机包列表…".to_string()
+        } else {
+            format!("没有{}的包。按 y 切换，或按 / 清空搜索。", app.userpk.only.label())
+        };
+        f.render_widget(Paragraph::new(text).style(Style::default().fg(DIM)), inner);
+        return;
+    }
+
+    let rows: Vec<Row> = visible
+        .iter()
+        .map(|&idx| {
+            let item = &app.userpk.items[idx];
+            let (text, style) = if item.disabled {
+                ("已停用", Style::default().fg(WARN))
+            } else {
+                ("启用中", Style::default().fg(OK))
+            };
+            Row::new(vec![
+                Cell::from(item.pkg.clone()),
+                Cell::from(if item.manual { "手动安装" } else { "预装/系统" })
+                    .style(Style::default().fg(DIM)),
+                Cell::from(Span::styled(text, style)),
+            ])
+        })
+        .collect();
+    let header = Row::new(vec!["包名", "来源", "状态"])
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Min(30),
+        Constraint::Length(10),
+        Constraint::Length(8),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .row_highlight_style(
+            Style::default()
+                .bg(SEL_BG)
+                .fg(SEL_FG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    let mut state = TableState::default().with_selected(Some(app.userpk.sel));
     f.render_stateful_widget(table, inner, &mut state);
 }
 
@@ -872,7 +946,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             f.render_widget(block, rect);
             let text = vec![
                 Line::styled("全局", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Line::raw("  1~5 或 Tab        切换页面        ? 帮助    q 退出"),
+                Line::raw("  1~6 或 Tab        切换页面        ? 帮助    q 退出"),
                 Line::raw("  D                 重新扫描设备"),
                 Line::raw("  Esc               中止当前步骤 / 停止批量（手机上的改动不回滚）"),
                 Line::raw("  F5                重启 adb（kill-server → start-server）并重连"),
@@ -914,6 +988,14 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  Esc 清搜索 → 退出「只看某一类」→ 退出「全部表外包」，逐步回到可疑包列表"),
                 Line::raw("  t 重新检测出厂停用的包（逐包 dumpsys，几秒到几十秒）"),
                 Line::raw("  停用/启用都记 journal，可在「记录」页回滚"),
+                Line::raw(""),
+                Line::styled(
+                    "用户包（全机已安装的包，按来源分）",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Line::raw("  y                 切换：预装/系统 ↔ 自己手动装的"),
+                Line::raw("  d 停用 · e 启用 · o 或 Enter 菜单（卸载/卸载锁定/详情）"),
+                Line::raw("  / 搜索包名 · r 重读 · 这里只是列出，不改「包筛选」的表单"),
                 Line::raw(""),
                 Line::styled(
                     "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚。",

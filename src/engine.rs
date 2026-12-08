@@ -90,7 +90,11 @@ pub enum JobKind {
 pub enum Msg {
     Line(String),
     Done { kind: JobKind, code: i32, output: String },
-    PkgData { installed: Vec<String>, disabled: Vec<String> },
+    PkgData {
+        installed: Vec<String>,
+        disabled: Vec<String>,
+        third_party: Vec<String>,
+    },
     DiscoverData(Vec<adb::PackageEntry>),
     FactoryDisabled {
         serial: String,
@@ -233,14 +237,16 @@ pub fn spawn_stream(
 
 pub fn spawn_pkg_query(adb_bin: String, serial: String, tx: Sender<Msg>) {
     thread::spawn(move || {
-        match (
-            adb::list_packages(&adb_bin, &serial, false),
-            adb::list_packages(&adb_bin, &serial, true),
-        ) {
-            (Ok(installed), Ok(disabled)) => {
-                let _ = tx.send(Msg::PkgData { installed, disabled });
+        let installed = adb::list_packages(&adb_bin, &serial, false);
+        let disabled = adb::list_packages(&adb_bin, &serial, true);
+        let third_party = adb::list_third_party(&adb_bin, &serial);
+        match (installed, disabled, third_party) {
+            (Ok(installed), Ok(disabled), third) => {
+                // 第三方列表读失败不影响主流程：都算预装，只是分不出「手动安装」。
+                let third_party = third.unwrap_or_default();
+                let _ = tx.send(Msg::PkgData { installed, disabled, third_party });
             }
-            (Err(e), _) | (_, Err(e)) => {
+            (Err(e), _, _) | (_, Err(e), _) => {
                 let _ = tx.send(Msg::Error(format!("读取包列表失败：{e}")));
             }
         }

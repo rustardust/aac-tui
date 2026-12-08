@@ -29,6 +29,7 @@ pub enum Tab {
     Packages,
     Discover,
     Journal,
+    UserPkgs,
 }
 
 impl Tab {
@@ -38,7 +39,8 @@ impl Tab {
             Tab::Foreground => Tab::Packages,
             Tab::Packages => Tab::Discover,
             Tab::Discover => Tab::Journal,
-            Tab::Journal => Tab::Flow,
+            Tab::Journal => Tab::UserPkgs,
+            Tab::UserPkgs => Tab::Flow,
         }
     }
 
@@ -49,6 +51,7 @@ impl Tab {
             Tab::Packages => Tab::Foreground,
             Tab::Discover => Tab::Packages,
             Tab::Journal => Tab::Discover,
+            Tab::UserPkgs => Tab::Journal,
         }
     }
 
@@ -59,6 +62,7 @@ impl Tab {
             Tab::Packages => 2,
             Tab::Discover => 3,
             Tab::Journal => 4,
+            Tab::UserPkgs => 5,
         }
     }
 }
@@ -223,6 +227,71 @@ pub enum DiscoverOnly {
     User,
 }
 
+/// 「用户包」页只看哪一类：厂商预装/系统，还是用户自己装的。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UserOnly {
+    Preinstall,
+    Manual,
+}
+
+impl UserOnly {
+    fn toggle(self) -> UserOnly {
+        match self {
+            UserOnly::Preinstall => UserOnly::Manual,
+            UserOnly::Manual => UserOnly::Preinstall,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UserOnly::Preinstall => "预装/系统",
+            UserOnly::Manual => "手动安装",
+        }
+    }
+}
+
+pub struct UserPkg {
+    pub pkg: String,
+    /// 来自 `pm list packages -3`：用户自己装的，不是厂商预装/系统应用。
+    pub manual: bool,
+    pub disabled: bool,
+}
+
+pub struct UserPkTab {
+    pub items: Vec<UserPkg>,
+    pub sel: usize,
+    pub only: UserOnly,
+    pub query: String,
+    pub search: bool,
+    pub loaded: bool,
+}
+
+impl UserPkTab {
+    pub fn visible(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        (0..self.items.len())
+            .filter(|&i| {
+                let it = &self.items[i];
+                let kind = match self.only {
+                    UserOnly::Preinstall => !it.manual,
+                    UserOnly::Manual => it.manual,
+                };
+                kind && (q.is_empty() || it.pkg.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    /// (预装/系统数, 手动安装数, 其中已停用数)
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let pre = self.items.iter().filter(|i| !i.manual).count();
+        (
+            pre,
+            self.items.len() - pre,
+            self.items.iter().filter(|i| i.disabled).count(),
+        )
+    }
+}
+
 pub struct DiscoverTab {
     pub items: Vec<DiscoverItem>,
     pub sel: usize,
@@ -373,6 +442,12 @@ pub struct App {
     pub pkgs: PkgTab,
     pub journal: JournalTab,
     pub discover: DiscoverTab,
+    pub userpk: UserPkTab,
+    /// 全机已安装包（`pm list packages --user 0`），「用户包」页用。
+    pub all_installed: Vec<String>,
+    /// 其中用户自己装的（`pm list packages -3`）。
+    pub third_party: HashSet<String>,
+    pub all_disabled: HashSet<String>,
     pub modal: Option<Modal>,
     pub running: Option<Running>,
     active_kind: Option<JobKind>,
@@ -457,6 +532,17 @@ impl App {
                 checked: HashSet::new(),
                 latest: HashMap::new(),
             },
+            userpk: UserPkTab {
+                items: Vec::new(),
+                sel: 0,
+                only: UserOnly::Preinstall,
+                query: String::new(),
+                search: false,
+                loaded: false,
+            },
+            all_installed: Vec::new(),
+            third_party: HashSet::new(),
+            all_disabled: HashSet::new(),
             discover: DiscoverTab {
                 items: Vec::new(),
                 sel: 0,
@@ -830,7 +916,10 @@ impl App {
                     }
                 }
             }
-            Msg::PkgData { installed, disabled } => {
+            Msg::PkgData { installed, disabled, third_party } => {
+                self.all_installed = installed.clone();
+                self.all_disabled = disabled.iter().cloned().collect();
+                self.third_party = third_party.iter().cloned().collect();
                 let inst: HashSet<&str> = installed.iter().map(|s| s.as_str()).collect();
                 let dis: HashSet<&str> = disabled.iter().map(|s| s.as_str()).collect();
                 for item in &mut self.pkgs.items {
@@ -856,6 +945,7 @@ impl App {
                 );
                 self.clamp_pkg_sel();
                 self.clamp_discover_sel();
+                self.rebuild_userpk();
             }
             Msg::Bulk { pkg, ok, msg } => {
                 let (done, total, mut okn, mut fail) = match &self.bulk {
@@ -922,6 +1012,23 @@ impl App {
                         PkgAction::Enable | PkgAction::Restore => d.disabled = false,
                         PkgAction::Uninstall => {
                             self.discover.items.retain(|x| x.pkg != pkg);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(u) = self.userpk.items.iter_mut().find(|u| u.pkg == pkg) {
+                    match action {
+                        PkgAction::Disable => {
+                            u.disabled = true;
+                            self.all_disabled.insert(pkg.clone());
+                        }
+                        PkgAction::Enable | PkgAction::Restore => {
+                            u.disabled = false;
+                            self.all_disabled.remove(&pkg);
+                        }
+                        PkgAction::Uninstall => {
+                            self.userpk.items.retain(|x| x.pkg != pkg);
+                            self.all_installed.retain(|x| x != &pkg);
                         }
                         _ => {}
                     }
@@ -1092,6 +1199,10 @@ impl App {
             self.discover_search_key(key.code);
             return;
         }
+        if self.tab == Tab::UserPkgs && self.userpk.search {
+            self.userpk_search_key(key.code);
+            return;
+        }
         match key.code {
             KeyCode::Tab => self.goto(self.tab.next()),
             KeyCode::BackTab => self.goto(self.tab.prev()),
@@ -1100,6 +1211,7 @@ impl App {
             KeyCode::Char('3') => self.goto(Tab::Packages),
             KeyCode::Char('4') => self.goto(Tab::Discover),
             KeyCode::Char('5') => self.goto(Tab::Journal),
+            KeyCode::Char('6') => self.goto(Tab::UserPkgs),
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::F(5) => self.restart_adb(),
@@ -1116,6 +1228,7 @@ impl App {
                 Tab::Packages => self.pkg_key(key.code),
                 Tab::Journal => self.journal_key(key.code),
                 Tab::Discover => self.discover_key(key.code),
+                Tab::UserPkgs => self.userpk_key(key.code),
             },
         }
     }
@@ -1145,6 +1258,13 @@ impl App {
                     self.fg_pending = true;
                     engine::spawn_foreground(self.adb_bin.clone(), serial, self.tx.clone());
                 }
+            }
+        }
+        if tab == Tab::UserPkgs && !self.userpk.loaded && !self.busy() {
+            if self.serial.is_some() {
+                self.refresh_packages();
+            } else {
+                self.status = "先选设备".to_string();
             }
         }
         if tab == Tab::Discover && !self.discover.loaded && !self.discover.scanning {
@@ -1373,6 +1493,149 @@ impl App {
         let mut s = self.discover.sel.min(n as usize - 1) as isize + delta;
         s = s.max(0).min(n - 1);
         self.discover.sel = s as usize;
+    }
+
+    /// 用最新的「已安装 / 第三方 / 已停用」三个集合重建「用户包」页。
+    fn rebuild_userpk(&mut self) {
+        let mut rows: Vec<UserPkg> = self
+            .all_installed
+            .iter()
+            .map(|p| UserPkg {
+                pkg: p.clone(),
+                manual: self.third_party.contains(p),
+                disabled: self.all_disabled.contains(p),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.pkg.cmp(&b.pkg));
+        self.userpk.items = rows;
+        self.userpk.loaded = true;
+        let n = self.userpk.visible().len();
+        if n == 0 {
+            self.userpk.sel = 0;
+        } else if self.userpk.sel >= n {
+            self.userpk.sel = n - 1;
+        }
+    }
+
+    fn move_userpk(&mut self, delta: i32) {
+        let n = self.userpk.visible().len();
+        if n == 0 {
+            self.userpk.sel = 0;
+            return;
+        }
+        let cur = self.userpk.sel.min(n - 1) as i32;
+        self.userpk.sel = (cur + delta).clamp(0, n as i32 - 1) as usize;
+    }
+
+    fn userpk_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.move_userpk(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_userpk(1),
+            KeyCode::PageUp => self.move_userpk(-10),
+            KeyCode::PageDown => self.move_userpk(10),
+            KeyCode::Home => {
+                self.userpk.sel = 0;
+            }
+            KeyCode::End => {
+                self.userpk.sel = self.userpk.visible().len().saturating_sub(1);
+            }
+            KeyCode::Char('y') => {
+                self.userpk.only = self.userpk.only.toggle();
+                self.userpk.sel = 0;
+                let (pre, man, _) = self.userpk.counts();
+                self.status = format!(
+                    "只看{}（预装/系统 {pre} 个，手动安装 {man} 个）",
+                    self.userpk.only.label()
+                );
+            }
+            KeyCode::Char('/') => {
+                self.userpk.search = true;
+                self.userpk.sel = 0;
+                self.status = "输入包名子串，Enter 确认，Esc 退出搜索".to_string();
+            }
+            KeyCode::Char('d') => self.userpk_quick(PkgAction::Disable),
+            KeyCode::Char('e') => self.userpk_quick(PkgAction::Enable),
+            KeyCode::Char('o') | KeyCode::Enter => self.open_userpk_action(),
+            KeyCode::Char('r') => {
+                self.status = "重读本机包列表…".to_string();
+                self.refresh_packages();
+            }
+            KeyCode::Char('q') => {}
+            _ => {}
+        }
+    }
+
+    fn userpk_search_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.userpk.search = false;
+                self.status = "搜索已关闭".to_string();
+            }
+            KeyCode::Enter => {
+                self.userpk.search = false;
+                self.status = format!(
+                    "筛选：{}",
+                    if self.userpk.query.is_empty() { "无" } else { &self.userpk.query }
+                );
+            }
+            KeyCode::Backspace => {
+                self.userpk.query.pop();
+                self.userpk.sel = 0;
+            }
+            KeyCode::Up => self.move_userpk(-1),
+            KeyCode::Down => self.move_userpk(1),
+            KeyCode::Char(c) if !c.is_control() => {
+                self.userpk.query.push(c);
+                self.userpk.sel = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn userpk_quick(&mut self, action: PkgAction) {
+        let Some(&idx) = self.userpk.visible().get(self.userpk.sel) else {
+            return;
+        };
+        let item = &self.userpk.items[idx];
+        let pkg = item.pkg.clone();
+        let wanted = match action {
+            PkgAction::Disable => !item.disabled,
+            _ => item.disabled,
+        };
+        if !wanted {
+            self.status = format!(
+                "{pkg} {}",
+                if action == PkgAction::Disable {
+                    "已经是停用状态"
+                } else {
+                    "当前不是停用状态"
+                }
+            );
+            return;
+        }
+        self.ask_pkg_action(pkg, action, "用户包");
+    }
+
+    fn open_userpk_action(&mut self) {
+        if self.busy() {
+            self.status = "有任务在跑，等它结束".to_string();
+            return;
+        }
+        let Some(&idx) = self.userpk.visible().get(self.userpk.sel) else {
+            return;
+        };
+        let item = &self.userpk.items[idx];
+        let pkg = item.pkg.clone();
+        let manual = item.manual;
+        let status = if item.disabled { PkgStatus::Disabled } else { PkgStatus::Enabled };
+        self.modal = Some(Modal::Actions {
+            pkg,
+            note: if manual { "手动安装".to_string() } else { "预装/系统".to_string() },
+            system: !manual,
+            status,
+            sel: 0,
+            stage: "用户包",
+        });
     }
 
     fn discover_key(&mut self, code: KeyCode) {
@@ -1674,6 +1937,9 @@ impl App {
         }
         if let Some(i) = self.fg.items.iter().find(|i| i.pkg == pkg) {
             return i.status;
+        }
+        if let Some(i) = self.userpk.items.iter().find(|i| i.pkg == pkg) {
+            return if i.disabled { PkgStatus::Disabled } else { PkgStatus::Enabled };
         }
         if let Some(i) = self.discover.items.iter().find(|i| i.pkg == pkg) {
             return if i.disabled { PkgStatus::Disabled } else { PkgStatus::Enabled };
