@@ -258,6 +258,8 @@ pub struct UserPkg {
     /// 真正的系统应用（`pm list packages -s`）不进这一页。
     pub manual: bool,
     pub disabled: bool,
+    /// 之前卸载过、现在不在机器上（从记录里补出来，状态列显示「未安装」，可以恢复）。
+    pub missing: bool,
 }
 
 pub struct UserPkTab {
@@ -1554,18 +1556,42 @@ impl App {
                         pkg: p.clone(),
                         manual: false,
                         disabled: self.all_disabled.contains(p),
+                        missing: false,
                     })
                 } else if self.third_party.contains(p) {
                     Some(UserPkg {
                         pkg: p.clone(),
                         manual: true,
                         disabled: self.all_disabled.contains(p),
+                        missing: false,
                     })
                 } else {
                     None
                 }
             })
             .collect();
+        // 记录里卸载过、机器上已经没了的包也列出来，不然卸载完就没地方点「恢复」了。
+        let installed: std::collections::HashSet<&str> =
+            self.all_installed.iter().map(|p| p.as_str()).collect();
+        let mut gone: Vec<String> = self
+            .journal
+            .entries
+            .iter()
+            .filter(|e| e.ok && e.action.starts_with("uninstall"))
+            .filter(|e| !installed.contains(e.pkg.as_str()))
+            .filter(|e| !rows.iter().any(|r| r.pkg == e.pkg))
+            .map(|e| e.pkg.clone())
+            .collect();
+        gone.sort();
+        gone.dedup();
+        for pkg in gone {
+            rows.push(UserPkg {
+                pkg,
+                manual: false,
+                disabled: false,
+                missing: true,
+            });
+        }
         rows.sort_by(|a, b| a.pkg.cmp(&b.pkg));
         self.userpk.items = rows;
         self.userpk.loaded = true;
@@ -1658,6 +1684,10 @@ impl App {
         };
         let item = &self.userpk.items[idx];
         let pkg = item.pkg.clone();
+        if item.missing {
+            self.status = format!("{pkg} 现在没装，用 o 菜单里的「恢复」");
+            return;
+        }
         let wanted = match action {
             PkgAction::Disable => !item.disabled,
             _ => item.disabled,
@@ -1687,10 +1717,22 @@ impl App {
         let item = &self.userpk.items[idx];
         let pkg = item.pkg.clone();
         let manual = item.manual;
-        let status = if item.disabled { PkgStatus::Disabled } else { PkgStatus::Enabled };
+        let status = if item.missing {
+            PkgStatus::Missing
+        } else if item.disabled {
+            PkgStatus::Disabled
+        } else {
+            PkgStatus::Enabled
+        };
         self.modal = Some(Modal::Actions {
             pkg,
-            note: if manual { "手动安装".to_string() } else { "厂商预装".to_string() },
+            note: if item.missing {
+                "已卸载".to_string()
+            } else if manual {
+                "手动安装".to_string()
+            } else {
+                "厂商预装".to_string()
+            },
             system: !manual,
             status,
             sel: 0,
@@ -1957,6 +1999,10 @@ impl App {
     }
 
     pub fn action_menu(&self, status: PkgStatus, system: bool) -> Vec<PkgAction> {
+        if status == PkgStatus::Missing {
+            // 没装的包只剩「恢复」有意义，别把「卸载/清除数据」摆出来。
+            return vec![PkgAction::Restore, PkgAction::Info];
+        }
         let mut items = vec![PkgAction::Launch, PkgAction::ForceStop];
         match status {
             PkgStatus::Enabled => items.push(PkgAction::Disable),

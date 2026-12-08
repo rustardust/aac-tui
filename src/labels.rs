@@ -257,6 +257,56 @@ fn axml_label(buf: &[u8]) -> Option<Label> {
     None
 }
 
+/// 读 APK 里 `<manifest package="…">` 的包名（用来确认「这个 apk 是不是那个包」）。
+pub fn read_package_name(adb: &str, serial: &str, apk: &str) -> Result<Option<String>, String> {
+    let entries = zip_entries(adb, serial, apk)?;
+    let Some(man) = entries.get("AndroidManifest.xml") else {
+        return Ok(None);
+    };
+    let buf = read_entry(adb, serial, apk, man)?;
+    Ok(axml_manifest_package(&buf))
+}
+
+fn axml_manifest_package(buf: &[u8]) -> Option<String> {
+    let mut off = read_u16(buf, 2)? as usize;
+    let mut strings: Vec<String> = Vec::new();
+    while off + 8 <= buf.len() {
+        let typ = read_u16(buf, off)?;
+        let size = read_u32(buf, off + 4)? as usize;
+        if size < 8 {
+            return None;
+        }
+        match typ {
+            RES_STRING_POOL => strings = str_pool(buf, off)?,
+            RES_XML_START_ELEMENT => {
+                let name_index = read_u32(buf, off + 20)? as usize;
+                let attr_start = read_u16(buf, off + 24)? as usize;
+                let attr_size = read_u16(buf, off + 26)? as usize;
+                let attr_count = read_u16(buf, off + 28)? as usize;
+                if strings.get(name_index).map(|s| s.as_str()) != Some("manifest") {
+                    off += size;
+                    continue;
+                }
+                for i in 0..attr_count {
+                    let a = off + 16 + attr_start + i * attr_size.max(1);
+                    let attr_name = strings
+                        .get(read_u32(buf, a + 4)? as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    if attr_name != "package" {
+                        continue;
+                    }
+                    return strings.get(read_u32(buf, a + 16)? as usize).cloned();
+                }
+                return None;
+            }
+            _ => {}
+        }
+        off += size;
+    }
+    None
+}
+
 fn str_pool(buf: &[u8], off: usize) -> Option<Vec<String>> {
     let count = read_u32(buf, off + 8)? as usize;
     let flags = read_u32(buf, off + 16)?;

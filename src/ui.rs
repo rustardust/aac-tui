@@ -581,7 +581,9 @@ fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|&idx| {
             let item = &app.userpk.items[idx];
-            let (text, style) = if item.disabled {
+            let (text, style) = if item.missing {
+                ("未安装", Style::default().fg(DIM))
+            } else if item.disabled {
                 ("已停用", Style::default().fg(WARN))
             } else {
                 ("启用中", Style::default().fg(OK))
@@ -589,8 +591,14 @@ fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
             Row::new(vec![
                 label_cell(app, &item.pkg, 18),
                 Cell::from(item.pkg.clone()),
-                Cell::from(if item.manual { "手动安装" } else { "厂商预装" })
-                    .style(Style::default().fg(DIM)),
+                Cell::from(if item.missing {
+                    "已卸载"
+                } else if item.manual {
+                    "手动安装"
+                } else {
+                    "厂商预装"
+                })
+                .style(Style::default().fg(DIM)),
                 Cell::from(Span::styled(text, style)),
             ])
         })

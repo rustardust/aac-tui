@@ -536,20 +536,34 @@ fn preinstall_apk(adb: &str, serial: &str, pkg: &str) -> Result<Option<String>, 
     let Some(seg) = pkg.rsplit('.').next() else {
         return Ok(None);
     };
-    if seg.len() < 3 {
-        return Ok(None);
+    // 先按文件名猜（iBiliPlayer、PrcCompass 这类命中了就省事）。
+    if seg.len() >= 3 {
+        let out = shell(
+            adb,
+            serial,
+            &format!(
+                "find /product/preinstall /oem/preinstall /data/preinstall -maxdepth 2 -iname '*{seg}*.apk' 2>/dev/null || true"
+            ),
+        )?;
+        if let Some(hit) = out.lines().map(|l| l.trim()).find(|l| l.ends_with(".apk")) {
+            return Ok(Some(hit.to_string()));
+        }
     }
+    // 名字对不上（比如 com.motorola.cn.deskclock 的 apk 叫 PrcAlarm.apk）：
+    // 把预装目录里的 apk 逐个读 manifest 里的 package 名比对。
     let out = shell(
         adb,
         serial,
-        &format!(
-            "find /product/preinstall /oem/preinstall /data/preinstall -maxdepth 2 -iname '*{seg}*.apk' 2>/dev/null || true"
-        ),
+        "find /product/preinstall /oem/preinstall /data/preinstall -maxdepth 2 -iname '*.apk' 2>/dev/null || true",
     )?;
-    Ok(out
-        .lines()
-        .map(|l| l.trim().to_string())
-        .find(|l| l.ends_with(".apk")))
+    for apk in out.lines().map(|l| l.trim()).filter(|l| l.ends_with(".apk")).take(40) {
+        if let Ok(Some(name)) = crate::labels::read_package_name(adb, serial, apk) {
+            if name == pkg {
+                return Ok(Some(apk.to_string()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub fn is_system_package(adb: &str, serial: &str, pkg: &str) -> Result<bool, String> {
