@@ -1366,12 +1366,17 @@ impl App {
                 self.status = "输入包名子串，Enter 确认，Esc 退出搜索".to_string();
             }
             KeyCode::Esc => {
-                if self.discover.query.is_empty() {
-                    self.status = "没有搜索条件".to_string();
-                } else {
+                if !self.discover.query.is_empty() {
                     self.discover.query.clear();
                     self.discover.sel = 0;
                     self.status = "已清空搜索".to_string();
+                } else if self.discover.only != DiscoverOnly::All {
+                    // 先退出「只看某一类」，回到普通发现页。
+                    self.discover.only = DiscoverOnly::All;
+                    self.discover.sel = 0;
+                    self.status = "已回到全部表外包".to_string();
+                } else {
+                    self.status = "没有搜索条件".to_string();
                 }
             }
             KeyCode::Char('x') => {
