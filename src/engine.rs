@@ -94,6 +94,7 @@ pub enum Msg {
     Done { kind: JobKind, code: i32, output: String },
     PkgData { installed: Vec<String>, disabled: Vec<String> },
     DiscoverData(Vec<adb::PackageEntry>),
+    FactoryDisabled { serial: String, list: Vec<String> },
     Bulk { pkg: String, ok: bool, msg: String },
     BulkDone { label: String },
     PkgAction { pkg: String, action: PkgAction, ok: bool, msg: String },
@@ -240,6 +241,18 @@ pub fn spawn_pkg_query(adb_bin: String, serial: String, tx: Sender<Msg>) {
             (Err(e), _) | (_, Err(e)) => {
                 let _ = tx.send(Msg::Error(format!("读取包列表失败：{e}")));
             }
+        }
+    });
+}
+
+/// 扫一遍「出厂就停用」的包（逐个 dumpsys，比较慢，所以放后台）。
+pub fn spawn_factory_query(adb_bin: String, serial: String, tx: Sender<Msg>) {
+    thread::spawn(move || match adb::factory_disabled(&adb_bin, &serial) {
+        Ok(list) => {
+            let _ = tx.send(Msg::FactoryDisabled { serial, list });
+        }
+        Err(e) => {
+            let _ = tx.send(Msg::Error(format!("检测出厂停用的包失败：{e}")));
         }
     });
 }

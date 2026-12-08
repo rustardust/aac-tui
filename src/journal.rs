@@ -113,7 +113,6 @@ pub fn export_receipt(
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("建目录 {}：{e}", dir.display()))?;
     let now = chrono::Local::now();
-    let stamp = now.format("%Y%m%d%H%M%S").to_string();
     let name = if android.is_empty() {
         device.to_string()
     } else {
@@ -125,7 +124,9 @@ pub fn export_receipt(
     } else {
         format!("{} {}", file_safe(device), file_safe(serial))
     };
-    let path = dir.join(format!("{stamp} {base}.txt"));
+    // 一台设备只有一份回执：文件名不带时间戳，内容每次按 journal 全量重写，
+    // 所以旧的操作不会被冲掉，而是「叠」在一起。
+    let path = dir.join(format!("{base}.txt"));
 
     let mut mine: Vec<&Entry> = entries.iter().filter(|e| e.serial == serial).collect();
     mine.sort_by(|a, b| a.ts.cmp(&b.ts));
@@ -206,29 +207,22 @@ pub fn export_receipt(
     out.push_str("\n  停用/卸载可在「记录」页勾选后一键回滚；本文件每次操作后自动重写。\n");
 
     std::fs::write(&path, out).map_err(|e| format!("写 {}：{e}", path.display()))?;
-    // 历史回执保留（文件名带时间戳，按名字排序就是按时间排序），
-    // 只给同一台设备设个上限，免得目录无限长；顺带清掉旧版 .md。
-    const KEEP_PER_DEVICE: usize = 30;
+    // 只留这一份：清掉同序列号此前带时间戳的、或机型名不一样的旧回执（含旧版 .md）。
     if let Ok(read) = std::fs::read_dir(dir) {
-        let tail = format!(" {}.txt", file_safe(serial));
-        let md = format!("{}.md", file_safe(serial));
-        let mut mine: Vec<PathBuf> = Vec::new();
+        let safe = file_safe(serial);
         for entry in read.flatten() {
             let p = entry.path();
-            let fname = entry.file_name().to_string_lossy().to_string();
             if p == path {
                 continue;
             }
-            if fname == md {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let old = fname == format!("{safe}.txt")
+                || fname == format!("{safe}.md")
+                || fname.ends_with(&format!(" {safe}.txt"))
+                || fname.ends_with(&format!(" {safe}.md"));
+            if old {
                 let _ = std::fs::remove_file(&p);
-            } else if fname.ends_with(&tail) || fname == format!("{}.txt", file_safe(serial)) {
-                mine.push(p);
             }
-        }
-        mine.sort();
-        let drop = mine.len().saturating_sub(KEEP_PER_DEVICE - 1);
-        for p in mine.into_iter().take(drop) {
-            let _ = std::fs::remove_file(p);
         }
     }
     Ok(path)
@@ -241,4 +235,50 @@ pub fn latest_actions(entries: &[Entry]) -> HashMap<(String, String), String> {
         map.insert((e.serial.clone(), e.pkg.clone()), e.action.clone());
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ts: &str, pkg: &str) -> Entry {
+        Entry {
+            ts: ts.to_string(),
+            serial: "ABC123".to_string(),
+            pkg: pkg.to_string(),
+            stage: "包筛选".to_string(),
+            action: "disable".to_string(),
+            ok: true,
+            prev: "启用中".to_string(),
+            now: "已停用".to_string(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn one_receipt_per_device_and_content_accumulates() {
+        let dir = std::env::temp_dir().join(format!("aac-receipt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let first = vec![entry("2026-12-08 10:00:00", "com.a.one")];
+        let p1 = export_receipt(&dir, "ABC123", "Demo Phone", "15", &first).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "Demo Phone ABC123.txt");
+
+        // 第二次导出：追加了一条，文件名不变，旧内容还在。
+        let mut second = first.clone();
+        second.push(entry("2026-12-08 11:00:00", "com.a.two"));
+        let p2 = export_receipt(&dir, "ABC123", "Demo Phone", "15", &second).unwrap();
+        assert_eq!(p1, p2);
+
+        let files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files.len(), 1, "一台设备只该留一个文件：{files:?}");
+
+        let text = std::fs::read_to_string(&p2).unwrap();
+        assert!(text.contains("com.a.one") && text.contains("com.a.two"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

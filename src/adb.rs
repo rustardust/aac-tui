@@ -344,6 +344,28 @@ pub fn pkg_state(adb: &str, serial: &str, pkg: &str) -> Result<PkgState, String>
     Ok(state)
 }
 
+/// 出厂就停用的包（厂商预装但默认关着）。
+///
+/// Android 的启用状态：0 默认、1 启用、2 停用、3 被用户停用、4 用到时才启用。
+/// `pm disable-user`（本程序的停用）写的是 3，厂商预置的停用是 2 或 4，
+/// 所以能把「它本来就是这样」和「我们动过」分开。
+pub fn factory_disabled(adb: &str, serial: &str) -> Result<Vec<String>, String> {
+    let out = run(adb, &["-s", serial, "shell", "pm list packages -d"])?;
+    let mut hits: Vec<String> = Vec::new();
+    for line in out.lines() {
+        let Some(pkg) = line.trim().strip_prefix("package:") else {
+            continue;
+        };
+        if let Ok(state) = pkg_state(adb, serial, pkg) {
+            if matches!(state.enabled, Some(2) | Some(4)) {
+                hits.push(pkg.to_string());
+            }
+        }
+    }
+    hits.sort();
+    Ok(hits)
+}
+
 fn extract_i32(text: &str, key: &str) -> Option<i32> {
     let idx = text.find(key)? + key.len();
     let digits: String = text[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -589,6 +611,43 @@ pub fn device_info(adb: &str, serial: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 假 adb：`pm list packages -d` 列三个包，dumpsys 分别给 2 / 3 / 4 三个状态。
+    fn fake_adb() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("aac-fake-adb-{nanos}"));
+        let script = r#"#!/bin/sh
+case "$*" in
+  *"pm list packages -d"*)
+    echo "package:com.a" ; echo "package:com.b" ; echo "package:com.c" ;;
+  *"dumpsys package com.a"*)
+    echo "    User 0: ceDataInode=1 installed=true stopped=false enabled=2" ;;
+  *"dumpsys package com.b"*)
+    echo "    User 0: ceDataInode=1 installed=true stopped=false enabled=3" ;;
+  *"dumpsys package com.c"*)
+    echo "    User 0: ceDataInode=1 installed=true stopped=false enabled=4" ;;
+  *) exit 1 ;;
+esac
+"#;
+        std::fs::write(&path, script).unwrap();
+        let mut perm = std::fs::metadata(&path).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&path, perm).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn factory_disabled_skips_user_disabled() {
+        let adb = fake_adb();
+        let list = factory_disabled(&adb, "S1").unwrap();
+        // 2 = 停用（厂商预置）、4 = 用到时才启用，都算出厂停用；3 是我们自己关的。
+        assert_eq!(list, vec!["com.a".to_string(), "com.c".to_string()]);
+        let _ = std::fs::remove_file(&adb);
+    }
 
     #[test]
     fn kills_child_that_never_exits() {

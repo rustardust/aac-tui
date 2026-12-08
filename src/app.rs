@@ -363,6 +363,10 @@ pub struct App {
     pub tick: u64,
     /// 当前按键是否带着 Shift（流程页用来区分 Enter 与 Shift+Enter）。
     pub shift_held: bool,
+    /// 出厂就停用的包（厂商预装默认关闭），来自 adb::factory_disabled。
+    pub factory: HashSet<String>,
+    /// 检测进行中，避免重复发请求。
+    pub factory_pending: bool,
 }
 
 impl App {
@@ -391,6 +395,8 @@ impl App {
 
         let mut app = App {
             shift_held: false,
+            factory: HashSet::new(),
+            factory_pending: false,
             engine_dir,
             backups_dir,
             captures_dir,
@@ -561,7 +567,22 @@ impl App {
         let Some(serial) = self.serial.clone() else {
             return;
         };
-        engine::spawn_pkg_query(self.adb_bin.clone(), serial, self.tx.clone());
+        engine::spawn_pkg_query(self.adb_bin.clone(), serial.clone(), self.tx.clone());
+        self.refresh_factory();
+    }
+
+    /// 检测「出厂就停用」的包（厂商预装默认关着的那些），后台跑，回来再标状态列。
+    fn refresh_factory(&mut self) {
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
+        if self.factory_pending {
+            return;
+        }
+        self.factory.clear();
+        self.factory_pending = true;
+        self.status = "正在检测出厂就停用的包…".to_string();
+        engine::spawn_factory_query(self.adb_bin.clone(), serial, self.tx.clone());
     }
 
     fn busy(&self) -> bool {
@@ -719,6 +740,27 @@ impl App {
                 self.discover.scanning = false;
                 self.clamp_discover_sel();
                 self.status = format!("扫描 {scanned} 个包，表单外候选 {candidates} 个");
+            }
+            Msg::FactoryDisabled { serial, list } => {
+                self.factory_pending = false;
+                if self.serial.as_deref() == Some(serial.as_str()) {
+                    self.factory = list.iter().cloned().collect();
+                    let in_form = self
+                        .pkgs
+                        .items
+                        .iter()
+                        .filter(|i| self.factory.contains(&i.pkg))
+                        .count();
+                    self.status = if list.is_empty() {
+                        "没有检测到出厂就停用的包".to_string()
+                    } else {
+                        format!(
+                            "出厂就停用的包 {} 个（表单里命中 {} 个），状态列会标「出厂停用」",
+                            list.len(),
+                            in_form
+                        )
+                    };
+                }
             }
             Msg::PkgData { installed, disabled } => {
                 let inst: HashSet<&str> = installed.iter().map(|s| s.as_str()).collect();
@@ -1242,6 +1284,7 @@ impl App {
             KeyCode::Char('o') | KeyCode::Enter => self.open_selected_action(),
             KeyCode::Char('G') => self.open_google_menu(),
             KeyCode::Char('r') => self.refresh_packages(),
+            KeyCode::Char('t') => self.refresh_factory(),
             KeyCode::Char('l') => {
                 self.modal = Some(Modal::Input {
                     title: "载入表单文件（一行一个包名）".to_string(),

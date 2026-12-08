@@ -114,7 +114,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
         Tab::Foreground => "d 停用 · u 卸载 · o/Enter 菜单 · r 重读 · F5 刷新 adb",
         Tab::Packages => {
-            "Space 选 · o 操作 · d 停用 · e 启用 · f 筛选 · Esc 停止批量 · l 表单 · F5 刷新"
+            "Space 选 · o 操作 · d 停用 · e 启用 · f 筛选 · t 检测出厂停用 · Esc 停止批量 · l 表单 · F5 刷新"
         }
         Tab::Journal => {
             "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · v 关开发者模式 · R 重载 · ? 帮助"
@@ -340,6 +340,14 @@ fn status_style(status: PkgStatus) -> (&'static str, Style) {
     }
 }
 
+/// 「停用」要分两种：厂商预装就关着的（2/4）和我们用 pm disable-user 关的（3）。
+fn status_cell(status: PkgStatus, factory: bool) -> (&'static str, Style) {
+    if factory && status == PkgStatus::Disabled {
+        return ("出厂停用", Style::default().fg(DIM));
+    }
+    status_style(status)
+}
+
 fn status_label(status: PkgStatus) -> &'static str {
     status_style(status).0
 }
@@ -373,7 +381,7 @@ fn draw_foreground(f: &mut Frame, area: Rect, app: &mut App) {
         .items
         .iter()
         .map(|it| {
-            let (text, style) = status_style(it.status);
+            let (text, style) = status_cell(it.status, app.factory.contains(&it.pkg));
             Row::new(vec![
                 Cell::from(if it.current { "●" } else { " " })
                     .style(Style::default().fg(if it.current { OK } else { DIM })),
@@ -419,9 +427,10 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &mut App) {
         .border_style(Style::default().fg(Color::Indexed(240)))
         .title(Span::styled(
             format!(
-                " 表单：{} · 筛选 {} · 共 {total} · 已装 {installed} · 启用 {enabled} · 选中 {selected}{} ",
+                " 表单：{} · 筛选 {} · 共 {total} · 已装 {installed} · 启用 {enabled} · 出厂停用 {} · 选中 {selected}{} ",
                 app.form_source,
                 app.pkgs.filter.label(),
+                app.factory.len(),
                 match &app.foreground {
                     Some((pkg, act)) => format!(" · 前台 {pkg}/{act}"),
                     None => String::new(),
@@ -449,7 +458,7 @@ fn draw_packages(f: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|&idx| {
             let item = &app.pkgs.items[idx];
-            let (text, style) = status_style(item.status);
+            let (text, style) = status_cell(item.status, app.factory.contains(&item.pkg));
             Row::new(vec![
                 Cell::from(if item.selected { "[x]" } else { "[ ]" }),
                 Cell::from(item.pkg.clone()),
@@ -531,7 +540,9 @@ fn draw_discover(f: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|&idx| {
             let it = &app.discover.items[idx];
-            let (state, style) = if it.disabled {
+            let (state, style) = if it.disabled && app.factory.contains(&it.pkg) {
+                ("出厂停用", Style::default().fg(DIM))
+            } else if it.disabled {
                 ("已停用", Style::default().fg(OK))
             } else {
                 ("启用中", Style::default().fg(WARN))
@@ -875,6 +886,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::styled("包筛选（只处理表单里的包）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  Space 勾选 · a 选中可见的启用包 · n 清空"),
                 Line::raw("  f 换筛选 · d 停用选中 · e 启用选中 · r 刷新"),
+                Line::raw("  t 重新检测「出厂停用」的包（状态列标灰，别当成我们关的）"),
                 Line::raw("  o 或 Enter 单包操作 · G Google 套件批量管理"),
                 Line::raw("  l 载入另一个表单文件"),
                 Line::raw(""),
