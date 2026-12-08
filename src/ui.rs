@@ -886,7 +886,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  PgUp/PgDn/Home/End 翻输出        s 重读设备状态"),
                 Line::raw(""),
                 Line::styled("前台（正在用的应用）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Line::raw("  d 停用（系统应用优先用这个） · u 卸载（用户应用）"),
+                Line::raw("  d 停用（系统应用优先用这个） · u 卸载（预装/用户应用自动保留数据）"),
                 Line::raw("  o 或 Enter 完整操作菜单（软件信息即详情） · r 重读前台"),
                 Line::raw("  自动轮询最近 30 个前台包，可回看后再操作"),
                 Line::raw(""),

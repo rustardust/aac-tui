@@ -897,7 +897,7 @@ impl App {
                         PkgAction::Enable | PkgAction::Restore => {
                             item.status = PkgStatus::Enabled
                         }
-                        PkgAction::Uninstall | PkgAction::UninstallKeep => {
+                        PkgAction::Uninstall => {
                             item.status = PkgStatus::Missing;
                             item.selected = false;
                         }
@@ -910,7 +910,7 @@ impl App {
                         PkgAction::Enable | PkgAction::Restore => {
                             item.status = PkgStatus::Enabled
                         }
-                        PkgAction::Uninstall | PkgAction::UninstallKeep => {
+                        PkgAction::Uninstall => {
                             item.status = PkgStatus::Missing;
                         }
                         _ => {}
@@ -920,7 +920,7 @@ impl App {
                     match action {
                         PkgAction::Disable => d.disabled = true,
                         PkgAction::Enable | PkgAction::Restore => d.disabled = false,
-                        PkgAction::Uninstall | PkgAction::UninstallKeep => {
+                        PkgAction::Uninstall => {
                             self.discover.items.retain(|x| x.pkg != pkg);
                         }
                         _ => {}
@@ -1641,7 +1641,6 @@ impl App {
             _ => {}
         }
         items.push(PkgAction::ClearData);
-        items.push(PkgAction::UninstallKeep);
         items.push(PkgAction::Uninstall);
         items.push(PkgAction::Restore);
         if !system {
@@ -1658,8 +1657,9 @@ impl App {
             PkgAction::Enable => format!("pm enable --user 0 {pkg}"),
             PkgAction::Disable => format!("pm disable-user --user 0 {pkg}"),
             PkgAction::ClearData => format!("pm clear --user 0 {pkg}"),
-            PkgAction::UninstallKeep => format!("pm uninstall -k --user 0 {pkg}"),
-            PkgAction::Uninstall => format!("pm uninstall --user 0 {pkg}"),
+            PkgAction::Uninstall => format!(
+                "pm uninstall -k --user 0 {pkg}（预装/用户应用保留数据；系统应用不带 -k）"
+            ),
             PkgAction::Restore => format!("cmd package install-existing --user 0 {pkg}"),
             PkgAction::ToggleLock => {
                 format!("service call package <版本对应 opcode> s16 {pkg} …（读当前状态后取反）")
@@ -1695,7 +1695,6 @@ impl App {
             PkgAction::Disable
                 | PkgAction::ClearData
                 | PkgAction::Uninstall
-                | PkgAction::UninstallKeep
                 | PkgAction::ToggleLock
         ) && adb::NEVER.contains(&pkg.as_str());
         if blocked {
@@ -1723,7 +1722,8 @@ impl App {
         ];
         if system && action.destructive() {
             lines.push("注意：这是系统应用。卸载/清数据可能影响系统功能；".to_string());
-            lines.push("卸载后可用「恢复系统软件」找回，但数据可能已经丢失。".to_string());
+            lines.push("预装包和用户应用按 -k 卸载（保留数据），恢复后数据还在。".to_string());
+            lines.push("卸载后可用「恢复系统软件」找回来。".to_string());
         }
         if action == PkgAction::Uninstall {
             lines.push("注意：会连应用数据一起删除，不能靠 journal 恢复数据。".to_string());

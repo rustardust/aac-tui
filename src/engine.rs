@@ -50,7 +50,6 @@ pub enum PkgAction {
     Enable,
     Disable,
     ClearData,
-    UninstallKeep,
     Uninstall,
     Restore,
     ToggleLock,
@@ -65,8 +64,7 @@ impl PkgAction {
             PkgAction::Enable => "启用",
             PkgAction::Disable => "停用",
             PkgAction::ClearData => "清除数据",
-            PkgAction::UninstallKeep => "卸载（保留数据）",
-            PkgAction::Uninstall => "卸载（含数据）",
+            PkgAction::Uninstall => "卸载（预装/用户应用保留数据）",
             PkgAction::Restore => "恢复系统软件",
             PkgAction::ToggleLock => "卸载锁定（切换）",
             PkgAction::Info => "软件信息",
@@ -76,7 +74,7 @@ impl PkgAction {
     pub fn destructive(self) -> bool {
         matches!(
             self,
-            PkgAction::ClearData | PkgAction::UninstallKeep | PkgAction::Uninstall
+            PkgAction::ClearData | PkgAction::Uninstall
         )
     }
 }
@@ -413,7 +411,6 @@ pub fn spawn_pkg_action(
             PkgAction::Enable => "enable",
             PkgAction::Disable => "disable",
             PkgAction::ClearData => "clear",
-            PkgAction::UninstallKeep => "uninstall-keep",
             PkgAction::Uninstall => "uninstall",
             PkgAction::Restore => "restore",
             PkgAction::ToggleLock => "lock",
@@ -488,8 +485,15 @@ pub fn spawn_pkg_action(
                 }
                 Err(e) => (false, e, prev.clone()),
             },
-            PkgAction::UninstallKeep | PkgAction::Uninstall => {
-                let keep = action == PkgAction::UninstallKeep;
+            PkgAction::Uninstall => {
+                // 预装包和用户自己装的包不在 /system 里，卸完想装回只能靠预装目录里的 APK
+                // 或重新下载，数据丢了就找不回来：默认 `-k` 保留数据。真正的系统应用
+                // （SystemUI、设置这类）不保留，它们的 APK 在系统分区里，恢复是干净的。
+                let keep = !adb::is_system_package(&adb_bin, &serial, &pkg).unwrap_or(true);
+                if keep {
+                    // 回执/记录里写清是「卸载保留数据」，回滚时就能找回数据。
+                    journal_action = "uninstall-keep".to_string();
+                }
                 match adb::uninstall_pkg(&adb_bin, &serial, &pkg, keep) {
                     Ok(out) => {
                         thread::sleep(Duration::from_millis(180));
