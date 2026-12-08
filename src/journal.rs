@@ -79,135 +79,146 @@ pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
     writeln!(f, "{line}").map_err(|e| format!("写 {}：{e}", path.display()))
 }
 
-/// 导出纯文本回执。一台设备固定一个文件（`<序列号>.txt`），
-/// 每次完整重写该设备的全部历史，adb 断连/重连不会分裂成多份。
+/// 显示宽度（CJK 记 2），用于对齐。
+fn width(s: &str) -> usize {
+    s.chars().map(|c| if (c as u32) < 0x2e80 { 1 } else { 2 }).sum()
+}
+
+fn pad(s: &str, w: usize) -> String {
+    format!("{s}{}", " ".repeat(w.saturating_sub(width(s))))
+}
+
+/// 文件名里只留安全字符，空格保留（用户要求「时间 机型 序列号」这种可读名字）。
+fn file_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 导出纯文本回执：`receipts/<生成时间> <机型> <序列号>.txt`。
+/// 每次完整重写该设备的全部历史，并删掉这台设备上一版回执，
+/// adb 断连/重连不会分裂成多份。
 pub fn export_receipt(
     dir: &Path,
     serial: &str,
     device: &str,
+    android: &str,
     entries: &[Entry],
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("建目录 {}：{e}", dir.display()))?;
-    let safe_serial: String = serial
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let path = dir.join(format!("{safe_serial}.txt"));
+    let now = chrono::Local::now();
+    let stamp = now.format("%Y%m%d%H%M%S").to_string();
+    let name = if android.is_empty() {
+        device.to_string()
+    } else {
+        format!("{device}（Android {android}）")
+    };
+    let path = dir.join(format!(
+        "{stamp} {} {}.txt",
+        file_safe(device),
+        file_safe(serial)
+    ));
 
     let mut mine: Vec<&Entry> = entries.iter().filter(|e| e.serial == serial).collect();
     mine.sort_by(|a, b| a.ts.cmp(&b.ts));
 
+    let ok = mine.iter().filter(|e| e.ok).count();
+    let fail = mine.len() - ok;
     let mut out = String::new();
     out.push_str("aac-tui 操作回执\n");
-    out.push_str("================\n\n");
-    out.push_str(&format!("机型：{device}\n"));
-    out.push_str(&format!("设备序列号：{serial}\n"));
+    out.push_str(&format!("机型：{name}\n"));
+    out.push_str(&format!("序列号：{serial}\n"));
     out.push_str(&format!(
-        "生成时间：{}\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        "生成：{}\n",
+        now.format("%Y-%m-%d %H:%M:%S")
     ));
-    out.push_str(&format!("记录条数：{}\n", mine.len()));
-    if let (Some(first), Some(last)) = (mine.first(), mine.last()) {
-        if first.ts == last.ts {
-            out.push_str(&format!("操作时间：{}\n", first.ts));
-        } else {
-            out.push_str(&format!("操作时间：{} ~ {}\n", first.ts, last.ts));
-        }
+    match (mine.first(), mine.last()) {
+        (Some(a), Some(b)) => out.push_str(&format!(
+            "记录：{} 条（成功 {ok}，失败 {fail}）  {} ~ {}\n",
+            mine.len(),
+            a.ts,
+            b.ts
+        )),
+        _ => out.push_str("记录：0 条\n"),
     }
-    out.push('\n');
 
-    out.push_str("一、每一步做了什么\n");
-    out.push_str("--------------------\n");
+    out.push_str("\n一、每一步\n");
     if mine.is_empty() {
-        out.push_str("  暂无记录。\n");
-    }
-    for (i, e) in mine.iter().enumerate() {
-        out.push_str(&format!(
-            "{}. {}  【{}】{} {}\n",
-            i + 1,
-            e.ts,
-            e.stage_label(),
-            e.action_label(),
-            e.pkg
-        ));
-        out.push_str(&format!(
-            "   结果：{}\n",
-            if e.ok { "成功" } else { "失败" }
-        ));
-        if !e.prev.is_empty() || !e.now.is_empty() {
-            out.push_str(&format!("   变化：{} → {}\n", e.prev, e.now));
-        }
-        if !e.note.is_empty() && e.note != e.now {
-            out.push_str(&format!("   备注：{}\n", e.note));
-        }
-    }
-    out.push('\n');
-
-    out.push_str("二、按步骤统计\n");
-    out.push_str("--------------\n");
-    let mut by_stage: HashMap<&str, (usize, usize, usize)> = HashMap::new();
-    for e in &mine {
-        let slot = by_stage.entry(e.stage_label()).or_default();
-        slot.0 += 1;
-        if e.ok {
-            slot.1 += 1;
-        } else {
-            slot.2 += 1;
-        }
-    }
-    if by_stage.is_empty() {
         out.push_str("  （无）\n");
     }
-    let mut stages: Vec<_> = by_stage.into_iter().collect();
-    stages.sort_by(|a, b| a.0.cmp(b.0));
-    for (stage, (total, ok, fail)) in stages {
-        out.push_str(&format!("  {stage}：{total} 条（成功 {ok}，失败 {fail}）\n"));
-    }
-    out.push('\n');
-
-    // 按动作分组的包清单：停用 / 启用 / 卸载 / 其它
-    let rule = |title: &str| -> String {
-        let width = title
-            .chars()
-            .map(|c| if (c as u32) < 0x2e80 { 1 } else { 2 })
-            .sum::<usize>();
-        "-".repeat(width.max(12))
-    };
-    let section = |out: &mut String, title: &str, pick: &dyn Fn(&str) -> bool| {
-        let hits: Vec<&&Entry> = mine.iter().filter(|e| pick(&e.action)).collect();
-        let head = format!("{title}（{}）", hits.len());
-        out.push_str(&format!("{head}\n{}\n", rule(&head)));
-        if hits.is_empty() {
-            out.push_str("  （无）\n");
+    for e in &mine {
+        let time = e.ts.split_once(' ').map(|(_, t)| t).unwrap_or(&e.ts);
+        let mut line = format!(
+            "  {}  {}  {}  {}{}",
+            pad(time, 8),
+            pad(e.stage_label(), 8),
+            pad(e.action_label(), 8),
+            pad(&e.pkg, 40),
+            if e.ok { "成功" } else { "失败" }
+        );
+        if !e.prev.is_empty() || !e.now.is_empty() {
+            line.push_str(&format!("  {} → {}", e.prev, e.now));
         }
-        for e in hits {
-            out.push_str(&format!(
-                "  - {}（{}，{}，{}）\n",
-                e.pkg,
-                e.stage_label(),
-                e.ts,
-                if e.ok { "成功" } else { "失败" }
-            ));
+        // 备注只在带来额外信息时才写（例如失败原因），别和「变化」重复一遍。
+        let redundant = !e.now.is_empty() && e.note.contains(&e.now);
+        if !e.note.is_empty() && !redundant {
+            line.push_str(&format!("  （{}）", e.note));
         }
+        out.push_str(&line);
         out.push('\n');
+    }
+
+    let list = |out: &mut String, title: &str, pick: &dyn Fn(&str) -> bool| {
+        let hits: Vec<&&Entry> = mine.iter().filter(|e| pick(&e.action)).collect();
+        if hits.is_empty() {
+            out.push_str(&format!("  {title}：无\n"));
+            return;
+        }
+        let pkgs: Vec<&str> = hits.iter().map(|e| e.pkg.as_str()).collect();
+        let failed = hits.iter().filter(|e| !e.ok).count();
+        out.push_str(&format!(
+            "  {title} {} 个{}{}：{}\n",
+            hits.len(),
+            if failed > 0 { "（其中失败 " } else { "" },
+            if failed > 0 {
+                format!("{failed} 个）")
+            } else {
+                String::new()
+            },
+            pkgs.join("、")
+        ));
     };
-    section(&mut out, "三、停用了哪些包", &|a| a == "disable");
-    section(&mut out, "四、启用了哪些包", &|a| a == "enable");
-    section(&mut out, "五、卸载了哪些包", &|a| {
-        a == "uninstall" || a == "uninstall-keep"
-    });
-    section(&mut out, "六、其它操作", &|a| {
+    out.push_str("\n二、合计\n");
+    list(&mut out, "停用", &|a| a == "disable");
+    list(&mut out, "启用", &|a| a == "enable");
+    list(&mut out, "卸载", &|a| a == "uninstall" || a == "uninstall-keep");
+    list(&mut out, "其它", &|a| {
         !matches!(a, "disable" | "enable" | "uninstall" | "uninstall-keep")
     });
-
-    out.push_str("说明\n");
-    out.push_str("----\n");
-    out.push_str("  本文件由 aac-tui 自动生成，每次操作后完整重写。\n");
-    out.push_str("  停用/卸载记录可在「记录」页勾选后一键回滚。\n");
+    out.push_str("\n  停用/卸载可在「记录」页勾选后一键回滚；本文件每次操作后自动重写。\n");
 
     std::fs::write(&path, out).map_err(|e| format!("写 {}：{e}", path.display()))?;
-    // 旧版本的 Markdown 回执清掉，避免两份并存。
-    let _ = std::fs::remove_file(dir.join(format!("{safe_serial}.md")));
+    // 这台设备上一版回执（含旧版 .md）删掉，只留最新一份。
+    if let Ok(read) = std::fs::read_dir(dir) {
+        let tail = format!(" {}.txt", file_safe(serial));
+        let md = format!("{}.md", file_safe(serial));
+        for entry in read.flatten() {
+            let p = entry.path();
+            if p == path {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.ends_with(&tail) || fname == md || fname == format!("{}.txt", file_safe(serial)) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
     Ok(path)
 }
 

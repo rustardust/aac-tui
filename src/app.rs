@@ -1728,8 +1728,8 @@ impl App {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("receipts");
-        let device = self.device_desc();
-        match journal::export_receipt(&dir, &serial, &device, &self.journal.entries) {
+        let (device, android) = self.device_desc();
+        match journal::export_receipt(&dir, &serial, &device, &android, &self.journal.entries) {
             Ok(path) => {
                 self.log(format!("回执已导出：{}", path.display()));
                 let name = path
@@ -1755,19 +1755,26 @@ impl App {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("receipts");
-        let device = self.device_desc();
-        if let Err(e) = journal::export_receipt(&dir, &serial, &device, &self.journal.entries) {
+        let (device, android) = self.device_desc();
+        if let Err(e) =
+            journal::export_receipt(&dir, &serial, &device, &android, &self.journal.entries)
+        {
             self.log(format!("自动更新回执失败：{e}"));
         }
     }
 
-    /// 回执抬头用的机型描述：品牌 型号（Android 版本）。
-    fn device_desc(&self) -> String {
+    /// 回执用的机型：`(品牌 型号, Android 版本)`，取不到就退回序列号。
+    fn device_desc(&self) -> (String, String) {
         match &self.info {
             Some(i) if !i.model.is_empty() => {
-                format!("{} {}（Android {}）", i.brand, i.model, i.android)
+                let name = if i.brand.is_empty() {
+                    i.model.clone()
+                } else {
+                    format!("{} {}", i.brand, i.model)
+                };
+                (name, i.android.clone())
             }
-            _ => self.serial.clone().unwrap_or_default(),
+            _ => (self.serial.clone().unwrap_or_default(), String::new()),
         }
     }
 
@@ -2615,8 +2622,13 @@ fn export_receipts(adb_bin: &str, journal_path: &Path) -> Result<(), String> {
         }
     }
     for serial in serials {
-        let device = adb::device_desc(adb_bin, &serial);
-        let path = journal::export_receipt(&dir, &serial, &device, &entries)?;
+        let (device, android) = adb::device_info(adb_bin, &serial);
+        let device = if device.is_empty() {
+            serial.clone()
+        } else {
+            device
+        };
+        let path = journal::export_receipt(&dir, &serial, &device, &android, &entries)?;
         println!("{}", path.display());
     }
     Ok(())
