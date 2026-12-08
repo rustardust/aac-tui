@@ -4,6 +4,7 @@ mod bundle;
 mod engine;
 mod form;
 mod journal;
+mod labels;
 mod ui;
 
 fn main() {

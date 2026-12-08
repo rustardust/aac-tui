@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -108,6 +109,12 @@ pub enum Msg {
     Foreground(Option<(String, String)>),
     FgMeta { pkg: String, system: Option<bool>, state: Option<adb::PkgState> },
     AdbRestarted(Result<String, String>),
+    /// 应用名解析进度：每解析出一批就送一次，界面先显示已解析的。
+    Labels {
+        serial: String,
+        labels: HashMap<String, String>,
+        done: bool,
+    },
     Error(String),
 }
 
@@ -234,6 +241,93 @@ pub fn spawn_stream(
     });
 
     Ok(Running { label, child, started: Instant::now() })
+}
+
+/// 后台解析应用名（读 APK 很慢，按设备缓存）。
+///
+/// 只解析「用户包」页里那些包（厂商预装 + 自己手动装的，一般几十个）；
+/// 系统应用几千个、名字也没人看，不在自动解析范围里。要全量就手动跑
+/// `aac-tui --labels`，结果同样进缓存，其它页也会跟着有名字。
+pub fn spawn_label_query(adb_bin: String, serial: String, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let cached = crate::labels::load_cache(&serial);
+        let (third, pre) = (
+            adb::list_third_party(&adb_bin, &serial).unwrap_or_default(),
+            adb::list_preinstall(&adb_bin, &serial).unwrap_or_default(),
+        );
+        let user: std::collections::HashSet<String> =
+            third.into_iter().chain(pre).collect();
+        let list = match adb::list_packages_with_paths(&adb_bin, &serial) {
+            Ok(list) => list,
+            Err(e) => {
+                let _ = tx.send(Msg::Error(format!("读取包路径失败：{e}")));
+                return;
+            }
+        };
+        let todo: Vec<(String, String)> = list
+            .into_iter()
+            .filter(|(pkg, apk)| {
+                user.contains(pkg)
+                    && !cached.get(pkg).map(|(p, _)| p == apk).unwrap_or(false)
+            })
+            .collect();
+
+        let store = Arc::new(Mutex::new(cached));
+        let queue = Arc::new(Mutex::new(todo));
+        let fresh = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let (store, queue, fresh) =
+                (store.clone(), queue.clone(), fresh.clone());
+            let (adb_bin, serial, tx) =
+                (adb_bin.clone(), serial.clone(), tx.clone());
+            workers.push(thread::spawn(move || loop {
+                let next = queue.lock().map(|mut q| q.pop()).unwrap_or(None);
+                let Some((pkg, apk)) = next else { break };
+                match crate::labels::read_label(&adb_bin, &serial, &apk) {
+                    Ok(Some(label)) => {
+                        if let Ok(mut store) = store.lock() {
+                            store.insert(pkg, (apk, label));
+                        }
+                    }
+                    Ok(None) => {
+                        if let Ok(mut store) = store.lock() {
+                            store.insert(pkg, (apk, String::new()));
+                        }
+                    }
+                    Err(_) => continue,
+                }
+                let done = fresh.fetch_add(1, Ordering::Relaxed) + 1;
+                if done % 20 == 0 {
+                    let labels = snapshot(&store);
+                    let _ = tx.send(Msg::Labels { serial: serial.clone(), labels, done: false });
+                }
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+        if fresh.load(Ordering::Relaxed) > 0 {
+            if let Ok(store) = store.lock() {
+                crate::labels::save_cache(&serial, &store);
+            }
+        }
+        let labels = snapshot(&store);
+        let _ = tx.send(Msg::Labels { serial, labels, done: true });
+    });
+}
+
+fn snapshot(store: &Mutex<crate::labels::Labels>) -> HashMap<String, String> {
+    store
+        .lock()
+        .map(|store| {
+            store
+                .iter()
+                .filter(|(_, (_, label))| !label.is_empty())
+                .map(|(pkg, (_, label))| (pkg.clone(), label.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn spawn_pkg_query(adb_bin: String, serial: String, tx: Sender<Msg>) {

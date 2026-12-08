@@ -53,6 +53,11 @@ pub fn captures_dir() -> Result<PathBuf, String> {
     Ok(state_dir()?.join("captures"))
 }
 
+/// 应用名缓存（每台设备一个 tsv）：解析 APK 里的 label 很慢，缓存起来。
+pub fn labels_dir() -> Result<PathBuf, String> {
+    Ok(state_dir()?.join("labels"))
+}
+
 /// 解包后的引擎目录；内容没变就复用已有目录。
 pub fn ensure_engine() -> Result<PathBuf, String> {
     ensure_engine_in(&ENGINE, ENGINE_HASH, &data_dir()?, PRUNE_AGE)

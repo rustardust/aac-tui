@@ -344,6 +344,55 @@ fn status_style(status: PkgStatus) -> (&'static str, Style) {
 }
 
 /// 「停用」要分两种：厂商预装就关着的（2/4）和我们用 pm disable-user 关的（3）。
+/// 字符显示宽度：东亚宽字符算 2 格。
+fn disp_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            if u >= 0x1100
+                && (u <= 0x115f
+                    || (0x2e80..=0xa4cf).contains(&u)
+                    || (0xac00..=0xd7a3).contains(&u)
+                    || (0xf900..=0xfaff).contains(&u)
+                    || (0xfe30..=0xfe6f).contains(&u)
+                    || (0xff00..=0xff60).contains(&u)
+                    || (0xffe0..=0xffe6).contains(&u)
+                    || u >= 0x1f300)
+            {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+/// 按显示宽度截断（超出部分用 `…` 收尾）。
+fn fit(s: &str, width: usize) -> String {
+    if disp_width(s) <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = disp_width(&c.to_string());
+        if used + w > width.saturating_sub(1) {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn label_cell(app: &App, pkg: &str, width: usize) -> Cell<'static> {
+    match app.label_of(pkg) {
+        Some(label) => Cell::from(fit(label, width)),
+        None => Cell::from("—").style(Style::default().fg(DIM)),
+    }
+}
+
 fn status_cell(status: PkgStatus, factory: bool) -> (&'static str, Style) {
     if factory && status == PkgStatus::Disabled {
         return ("出厂停用", Style::default().fg(DIM));
@@ -538,6 +587,7 @@ fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
                 ("启用中", Style::default().fg(OK))
             };
             Row::new(vec![
+                label_cell(app, &item.pkg, 18),
                 Cell::from(item.pkg.clone()),
                 Cell::from(if item.manual { "手动安装" } else { "厂商预装" })
                     .style(Style::default().fg(DIM)),
@@ -545,10 +595,11 @@ fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
             ])
         })
         .collect();
-    let header = Row::new(vec!["包名", "来源", "状态"])
+    let header = Row::new(vec!["应用", "包名", "来源", "状态"])
         .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
     let widths = [
-        Constraint::Min(30),
+        Constraint::Length(18),
+        Constraint::Min(28),
         Constraint::Length(10),
         Constraint::Length(8),
     ];
@@ -854,7 +905,10 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(ACCENT))
                 .title(Span::styled(
-                    format!(" 操作：{pkg} "),
+                    match app.label_of(pkg) {
+                        Some(label) => format!(" 操作：{label}（{pkg}） "),
+                        None => format!(" 操作：{pkg} "),
+                    },
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ));
             let inner = block.inner(rect);

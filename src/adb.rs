@@ -98,6 +98,8 @@ fn run(adb: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(adb);
     cmd.args(args);
     let (ok, stdout, stderr) = output_with_timeout(&mut cmd, "adb", ADB_TIMEOUT)?;
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     if !ok {
         let err = stderr.trim().to_string();
         let msg = if err.is_empty() { stdout.trim().to_string() } else { err };
@@ -116,11 +118,24 @@ fn output_with_timeout(
     cmd: &mut Command,
     what: &str,
     timeout: Duration,
-) -> Result<(bool, String, String), String> {
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("无法运行 {what}：{e}"))?;
+    // ETXTBSY（26）：可执行文件正被写（比如 dnf 正在换 adb 二进制），等一下重试。
+    let mut child = {
+        let mut attempt = 0;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 5 => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("无法运行 {what}：{e}")),
+            }
+        }
+    };
     let stdout = child
         .stdout
         .take()
@@ -160,11 +175,7 @@ fn output_with_timeout(
 
     let stdout = join_timeout(out_thread).unwrap_or_default();
     let stderr = join_timeout(err_thread).unwrap_or_default();
-    Ok((
-        status.success(),
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    ))
+    Ok((status.success(), stdout, stderr))
 }
 
 /// 子进程退出后等读取线程收尾，但绝不无限等（adb server 可能把管道留给守护进程）。
@@ -219,6 +230,39 @@ pub fn list_preinstall(adb: &str, serial: &str) -> Result<Vec<String>, String> {
 
 /// 全机包列表（带 APK 路径），用于「发现」页扫表外包。
 /// 用户自己装的包（第三方）：`pm list packages -3`，不含系统应用和厂商预装。
+/// 包名 → APK 路径（`pm list packages -f`），读应用名时要用。
+pub fn list_packages_with_paths(
+    adb: &str,
+    serial: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let out = shell(adb, serial, "pm list packages -f --user 0")?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("package:")?;
+            let (path, pkg) = rest.rsplit_once('=')?;
+            let (pkg, path) = (pkg.trim(), path.trim());
+            (!pkg.is_empty() && !path.is_empty()).then(|| (pkg.to_string(), path.to_string()))
+        })
+        .collect())
+}
+
+/// 读设备上的原始字节（`exec-out`），用于抓 APK 的局部内容：字符串转换会毁掉二进制。
+pub fn exec_out(adb: &str, serial: &str, cmdline: &str) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new(adb);
+    cmd.args(["-s", serial, "exec-out", cmdline]);
+    let (ok, stdout, stderr) = output_with_timeout(&mut cmd, "adb exec-out", ADB_TIMEOUT)?;
+    if !ok {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("adb exec-out {cmdline} 失败")
+        } else {
+            err
+        });
+    }
+    Ok(stdout)
+}
+
 pub fn list_third_party(adb: &str, serial: &str) -> Result<Vec<String>, String> {
     let out = shell(adb, serial, "pm list packages -3 --user 0")?;
     Ok(out
@@ -784,7 +828,8 @@ esac
         let (ok, stdout, _) = output_with_timeout(&mut cmd, "假 adb", Duration::from_secs(10))
             .expect("应该跑完");
         assert!(ok);
-        assert_eq!(stdout.lines().count(), 20000);
+        let text = String::from_utf8_lossy(&stdout);
+        assert_eq!(text.lines().count(), 20000);
     }
 
     #[test]
@@ -794,6 +839,7 @@ esac
         let (ok, _, stderr) = output_with_timeout(&mut cmd, "假 adb", Duration::from_secs(10))
             .expect("进程本身能跑完");
         assert!(!ok);
-        assert!(stderr.contains("出错了"), "{stderr}");
+        let err = String::from_utf8_lossy(&stderr);
+        assert!(err.contains("出错了"), "{err}");
     }
 }

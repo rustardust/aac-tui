@@ -21,6 +21,7 @@ use crate::engine::{self, BulkAction, JobKind, Msg, PkgAction, Running};
 use crate::form::{self, FormEntry};
 use crate::journal::{self, Entry};
 use crate::ui;
+use crate::labels;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -451,6 +452,10 @@ pub struct App {
     pub third_party: HashSet<String>,
     /// 其中厂商预装的用户应用（APK 在 `/product/preinstall/…`）。
     pub preinstall: HashSet<String>,
+    /// 包名 → 应用名（后台从 APK 里读出来，可能还没解析完）。
+    pub labels: HashMap<String, String>,
+    /// 应用名正在解析的是哪台设备（避免同一台重复起线程）。
+    pub labels_for: Option<String>,
     pub all_disabled: HashSet<String>,
     pub modal: Option<Modal>,
     pub running: Option<Running>,
@@ -547,6 +552,8 @@ impl App {
             all_installed: Vec::new(),
             third_party: HashSet::new(),
             preinstall: HashSet::new(),
+            labels: HashMap::new(),
+            labels_for: None,
             all_disabled: HashSet::new(),
             discover: DiscoverTab {
                 items: Vec::new(),
@@ -695,7 +702,30 @@ impl App {
             return;
         };
         engine::spawn_pkg_query(self.adb_bin.clone(), serial.clone(), self.tx.clone());
+        self.refresh_labels();
         self.refresh_factory(false);
+    }
+
+    /// 后台把包名翻成应用名（每台设备解析一次，结果缓存在 state 目录）。
+    fn refresh_labels(&mut self) {
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
+        if self.labels_for.as_deref() == Some(serial.as_str()) {
+            return;
+        }
+        self.labels_for = Some(serial.clone());
+        self.labels.clear();
+        self.labels = crate::labels::load_cache(&serial)
+            .into_iter()
+            .map(|(pkg, (_, label))| (pkg, label))
+            .collect();
+        engine::spawn_label_query(self.adb_bin.clone(), serial, self.tx.clone());
+    }
+
+    /// 应用名；还没解析出来就返回 None（界面退回显示包名）。
+    pub fn label_of(&self, pkg: &str) -> Option<&str> {
+        self.labels.get(pkg).map(|s| s.as_str()).filter(|s| !s.is_empty())
     }
 
     /// 检测「出厂就停用」的包（厂商预装默认关着的那些），后台跑，回来再标状态列。
@@ -755,6 +785,17 @@ impl App {
 
     fn on_msg(&mut self, msg: Msg) {
         match msg {
+            Msg::Labels { serial, labels, done } => {
+                if self.labels_for.as_deref() == Some(serial.as_str()) {
+                    self.labels = labels;
+                    if !done {
+                        self.status = format!(
+                            "正在读应用名…（已认出来 {} 个）",
+                            self.labels.len()
+                        );
+                    }
+                }
+            }
             Msg::Line(line) => {
                 if matches!(self.active_kind, Some(JobKind::Flow(_))) {
                     self.log(line);
@@ -3163,7 +3204,37 @@ fn journal_path(arg: Option<String>) -> Result<PathBuf, String> {
     }
 }
 
-/// `--receipt`：不开界面，给记录里出现过的每台设备都重写一份纯文本回执。
+/// `--labels`：不开界面，把当前设备的「包名 → 应用名」打印出来（调试/检查用）。
+fn dump_labels(adb_bin: &str) -> Result<(), String> {
+    let devices = adb::list_devices(adb_bin)?;
+    let device = devices
+        .iter()
+        .find(|d| d.state == "device")
+        .ok_or_else(|| "没有在线设备（先插 USB、开 USB 调试）".to_string())?;
+    let list = adb::list_packages_with_paths(adb_bin, &device.serial)?;
+    let mut ok = 0usize;
+    let mut miss = 0usize;
+    for (pkg, apk) in list {
+        match labels::read_label(adb_bin, &device.serial, &apk) {
+            Ok(Some(label)) => {
+                ok += 1;
+                println!("{label}\t{pkg}");
+            }
+            Ok(None) => {
+                miss += 1;
+                println!("—\t{pkg}");
+            }
+            Err(e) => {
+                miss += 1;
+                println!("!{e}\t{pkg}");
+            }
+        }
+    }
+    eprintln!("解析出 {ok} 个名字，{miss} 个没解析出来");
+    Ok(())
+}
+
+/// `--receipt`：不开界面，给记录里出现过的设备都重写一份纯文本回执。
 fn export_receipts(adb_bin: &str, journal_path: &Path) -> Result<(), String> {
     let entries = journal::load(journal_path);
     if entries.is_empty() {
@@ -3200,6 +3271,7 @@ fn print_help() {    println!(
           [--python <解释器>] [--adb <adb 路径>] [--journal <记录文件>]
   aac-tui --setup        创建内置 venv 并安装 uiautomator2（首次使用跑一次）
   aac-tui --receipt      不开界面，直接把记录导出成纯文本回执（receipts/<序列号>.txt）
+  aac-tui --labels       不开界面，把设备的「包名 → 应用名」打印出来（调试用）
   aac-tui --version      版本号与内嵌引擎摘要
 
   引擎：默认用编译期内嵌的 android-ad-cleaner（首次运行解包到
@@ -3220,6 +3292,7 @@ pub fn run() -> Result<(), String> {
         (None, None, None, None, None);
     let mut setup_mode = false;
     let mut receipt_mode = false;
+    let mut labels_mode = false;
     while i < args.len() {
         let need = |i: usize| -> Result<String, String> {
             args.get(i + 1).cloned().ok_or_else(|| format!("{} 需要参数", args[i]))
@@ -3231,6 +3304,7 @@ pub fn run() -> Result<(), String> {
             }
             "--setup" => setup_mode = true,
             "--receipt" | "--export-receipt" => receipt_mode = true,
+            "--labels" => labels_mode = true,
             "--python" => {
                 py_arg = Some(need(i)?);
                 i += 1;
@@ -3275,6 +3349,9 @@ pub fn run() -> Result<(), String> {
 
     if receipt_mode {
         return export_receipts(&adb_bin, &journal_path);
+    }
+    if labels_mode {
+        return dump_labels(&adb_bin);
     }
 
     let (base, base_label) = match form_arg {
