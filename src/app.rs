@@ -260,6 +260,8 @@ pub struct UserPkg {
     pub disabled: bool,
     /// 之前卸载过、现在不在机器上（从记录里补出来，状态列显示「未安装」，可以恢复）。
     pub missing: bool,
+    /// 来源是不是已知（装机时缓存过）；未知的卸载包只能显示「未知」。
+    pub source_known: bool,
 }
 
 pub struct UserPkTab {
@@ -460,6 +462,11 @@ pub struct App {
     /// 应用名正在解析的是哪台设备（避免同一台重复起线程）。
     pub labels_for: Option<String>,
     pub all_disabled: HashSet<String>,
+    /// 包名 → 是否手动安装（true）/ 厂商预装（false），来自每次读包时的分类。
+    /// 卸载后包就查不到了，靠这份缓存把「来源」标对。
+    pub sources: HashMap<String, bool>,
+    /// 最近一次失败的提示：停在状态栏里，直到用户按下一个键（免得被轮询消息顶掉）。
+    pub last_error: Option<String>,
     pub modal: Option<Modal>,
     pub running: Option<Running>,
     active_kind: Option<JobKind>,
@@ -544,6 +551,8 @@ impl App {
                 checked: HashSet::new(),
                 latest: HashMap::new(),
             },
+            sources: HashMap::new(),
+            last_error: None,
             userpk: UserPkTab {
                 items: Vec::new(),
                 sel: 0,
@@ -701,6 +710,7 @@ impl App {
     }
 
     fn refresh_packages(&mut self) {
+        self.load_sources();
         let Some(serial) = self.serial.clone() else {
             return;
         };
@@ -970,6 +980,15 @@ impl App {
                 self.all_disabled = disabled.iter().cloned().collect();
                 self.third_party = third_party.iter().cloned().collect();
                 self.preinstall = preinstall.iter().cloned().collect();
+                for p in &preinstall {
+                    self.sources.insert(p.clone(), false);
+                }
+                for p in &third_party {
+                    // 从预装 APK 重装回来的包会变成 /data/app 下的「第三方」包，
+                    // 但它的出身还是厂商预装，别让来源在这次恢复后翻脸。
+                    self.sources.entry(p.clone()).or_insert(true);
+                }
+                self.save_sources();
                 let inst: HashSet<&str> = installed.iter().map(|s| s.as_str()).collect();
                 let dis: HashSet<&str> = disabled.iter().map(|s| s.as_str()).collect();
                 for item in &mut self.pkgs.items {
@@ -1014,7 +1033,13 @@ impl App {
                 }
                 let mark = if ok { "✔" } else { "✖" };
                 self.log(format!("{mark} {pkg}：{msg}"));
-                self.status = format!("{done}/{total} · {pkg} {mark}");
+                // 失败时把原因直接摆在状态栏，别只留一个 ✖ 让人去翻日志。
+                if ok {
+                    self.status = format!("{done}/{total} · {pkg} {mark}");
+                } else {
+                    let short: String = msg.replace('\n', " ").chars().take(90).collect();
+                    self.last_error = Some(format!("{pkg} 失败：{short}"));
+                }
             }
             Msg::BulkDone { label } => {
                 let (ok, fail) = self
@@ -1031,6 +1056,13 @@ impl App {
             Msg::PkgAction { pkg, action, ok, msg } => {
                 let mark = if ok { "✔" } else { "✖" };
                 self.log(format!("{mark} {pkg} · {}：{msg}", action.label()));
+                // 单个操作失败时同样把原因留在状态栏（轮询消息会顶掉 status，所以走 last_error）。
+                if ok {
+                    self.status = format!("{}完成：{pkg}", action.label());
+                } else {
+                    let short: String = msg.replace('\n', " ").chars().take(90).collect();
+                    self.last_error = Some(format!("{pkg} {}失败：{short}", action.label()));
+                }
                 if let Some(item) = self.pkgs.items.iter_mut().find(|i| i.pkg == pkg) {
                     match action {
                         PkgAction::Disable => item.status = PkgStatus::Disabled,
@@ -1237,6 +1269,7 @@ impl App {
 
     fn on_key(&mut self, key: KeyEvent) {
         self.shift_held = key.modifiers.contains(KeyModifiers::SHIFT);
+        self.last_error = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.request_quit();
             return;
@@ -1558,13 +1591,16 @@ impl App {
                         manual: false,
                         disabled: self.all_disabled.contains(p),
                         missing: false,
+                        source_known: true,
                     })
                 } else if self.third_party.contains(p) {
+                    // 用缓存里的出身：预装包被卸载再装回来后仍算「厂商预装」。
                     Some(UserPkg {
                         pkg: p.clone(),
-                        manual: true,
+                        manual: self.sources.get(p).copied().unwrap_or(true),
                         disabled: self.all_disabled.contains(p),
                         missing: false,
+                        source_known: true,
                     })
                 } else {
                     None
@@ -1586,11 +1622,14 @@ impl App {
         gone.sort();
         gone.dedup();
         for pkg in gone {
+            let manual = self.sources.get(&pkg).copied().unwrap_or(true);
+            let source_known = self.sources.contains_key(&pkg);
             rows.push(UserPkg {
                 pkg,
-                manual: false,
+                manual,
                 disabled: false,
                 missing: true,
+                source_known,
             });
         }
         rows.sort_by(|a, b| a.pkg.cmp(&b.pkg));
@@ -1602,6 +1641,44 @@ impl App {
         } else if self.userpk.sel >= n {
             self.userpk.sel = n - 1;
         }
+    }
+
+    /// `~/.local/state/aac-tui/sources-<序列号>.tsv`：包名 → manual / preinstall。
+    /// 卸载掉的包查不到了，靠这份缓存把「来源」标对（不然会一律显示成厂商预装）。
+    fn sources_file(&self) -> Option<std::path::PathBuf> {
+        let serial = self.serial.as_deref()?;
+        let dir = bundle::state_dir().ok()?;
+        Some(dir.join(format!("sources-{}.tsv", crate::labels::file_safe(serial))))
+    }
+
+    pub fn load_sources(&mut self) {
+        let Some(path) = self.sources_file() else { return };
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        for line in text.lines() {
+            let mut it = line.split('\t');
+            let (Some(pkg), Some(kind)) = (it.next(), it.next()) else { continue };
+            if pkg.is_empty() {
+                continue;
+            }
+            self.sources.insert(pkg.to_string(), kind.trim() == "manual");
+        }
+    }
+
+    fn save_sources(&self) {
+        let Some(path) = self.sources_file() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut keys: Vec<(&String, &bool)> = self.sources.iter().collect();
+        keys.sort();
+        let mut text = String::new();
+        for (pkg, manual) in keys {
+            text.push_str(pkg);
+            text.push('\t');
+            text.push_str(if *manual { "manual" } else { "preinstall" });
+            text.push('\n');
+        }
+        let _ = std::fs::write(&path, text);
     }
 
     fn move_userpk(&mut self, delta: i32) {
@@ -1728,7 +1805,13 @@ impl App {
         self.modal = Some(Modal::Actions {
             pkg,
             note: if item.missing {
-                "已卸载".to_string()
+                if !item.source_known {
+                    "已卸载 · 来源未知".to_string()
+                } else if manual {
+                    "手动安装 · 已卸载".to_string()
+                } else {
+                    "厂商预装 · 已卸载".to_string()
+                }
             } else if manual {
                 "手动安装".to_string()
             } else {
@@ -1999,9 +2082,13 @@ impl App {
             Some(Modal::Actions { pkg, note, system, status, sel: 0, stage: "发现" });
     }
 
-    pub fn action_menu(&self, status: PkgStatus, system: bool) -> Vec<PkgAction> {
+    pub fn action_menu(&self, pkg: &str, status: PkgStatus, system: bool) -> Vec<PkgAction> {
         if status == PkgStatus::Missing {
-            // 没装的包只剩「恢复」有意义，别把「卸载/清除数据」摆出来。
+            // 没装的包只剩「恢复」有意义，别把「卸载/清除数据」摆出来；
+            // 自己装的应用卸载后安装包已经没了，「恢复」给不出来，只剩「软件信息」。
+            if self.sources.get(pkg) == Some(&true) {
+                return vec![PkgAction::Info];
+            }
             return vec![PkgAction::Restore, PkgAction::Info];
         }
         let mut items = vec![PkgAction::Launch, PkgAction::ForceStop];
@@ -2063,6 +2150,12 @@ impl App {
             self.status = "先选设备".to_string();
             return;
         }
+        if action == PkgAction::Restore && self.sources.get(&pkg) == Some(&true) {
+            self.status = format!(
+                "{pkg} 是自己装的，卸载后机器上没有它的安装包；需重新下载 APK"
+            );
+            return;
+        }
         let blocked = matches!(
             action,
             PkgAction::Disable
@@ -2093,6 +2186,20 @@ impl App {
                 }
             ),
         ];
+        if action == PkgAction::Restore
+            && self
+                .userpk
+                .items
+                .iter()
+                .any(|i| i.pkg == pkg && i.missing && i.manual)
+        {
+            lines.push("注意：这是自己装的应用，卸载时安装包已经删掉了，程序里没有副本；".to_string());
+            lines.push("「恢复」大概率失败，需要重新下载 APK 再装一次。".to_string());
+        }
+        if action == PkgAction::Uninstall && self.sources.get(&pkg) == Some(&true) {
+            lines.push("注意：这是你自己装的应用，卸载会把安装包一起删掉，程序里没有副本；".to_string());
+            lines.push("以后想再用只能重新下载 APK，恢复不了。".to_string());
+        }
         if system && action.destructive() {
             lines.push("注意：这是系统应用。卸载/清数据可能影响系统功能；".to_string());
             lines.push("预装包和用户应用按 -k 卸载（保留数据），恢复后数据还在。".to_string());
@@ -2499,7 +2606,7 @@ impl App {
                 _ => Some(Modal::Devices),
             },
             Modal::Actions { pkg, note, system, status, sel, stage } => {
-                let menu = self.action_menu(status, system);
+                let menu = self.action_menu(&pkg, status, system);
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => Some(Modal::Actions {
                         pkg,

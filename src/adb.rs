@@ -516,7 +516,11 @@ pub fn restore_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String>
         return Err(err);
     }
     let Some(apk) = preinstall_apk(adb, serial, pkg)? else {
-        return Err(format!("{err}；预装目录里也没找到 {pkg} 的 apk，可能需要恢复出厂/刷官方固件"));
+        // 自己装的应用（应用商店/手装 APK）卸载时安装包就被删了，机器上没有副本，
+        // 这里只能把话说清楚，别让人以为程序坏了。
+        return Err(format!(
+            "{err}；机器上也没有 {pkg} 的安装包了（自己装的应用卸载时安装包会被删掉）；需要重新下载 APK 再装一次，或恢复出厂/刷官方固件"
+        ));
     };
     let out = shell(adb, serial, &format!("pm install -r --user 0 {apk}"))?;
     Ok(format!("{out}；已从预装目录 {apk} 重新安装"))
@@ -556,14 +560,50 @@ fn preinstall_apk(adb: &str, serial: &str, pkg: &str) -> Result<Option<String>, 
         serial,
         "find /product/preinstall /oem/preinstall /data/preinstall -maxdepth 2 -iname '*.apk' 2>/dev/null || true",
     )?;
-    for apk in out.lines().map(|l| l.trim()).filter(|l| l.ends_with(".apk")).take(40) {
-        if let Ok(Some(name)) = crate::labels::read_package_name(adb, serial, apk) {
-            if name == pkg {
-                return Ok(Some(apk.to_string()));
-            }
-        }
+    let cands: Vec<String> = out
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.ends_with(".apk"))
+        .take(40)
+        .map(|l| l.to_string())
+        .collect();
+    if cands.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    // 读一个 APK 的 manifest 要来回几次 adb，几十个串着读能卡上半分钟；
+    // 4 个线程抢同一队列，谁先认出来就先收工。
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex};
+    let queue = Arc::new(Mutex::new(cands.into_iter()));
+    let found = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let (adb, serial, pkg) = (adb.to_string(), serial.to_string(), pkg.to_string());
+        let queue = Arc::clone(&queue);
+        let found = Arc::clone(&found);
+        let tx = tx.clone();
+        workers.push(std::thread::spawn(move || loop {
+            if found.load(AtomicOrdering::Relaxed) {
+                return;
+            }
+            let next = queue.lock().ok().and_then(|mut q| q.next());
+            let Some(apk) = next else { return };
+            if let Ok(Some(name)) = crate::labels::read_package_name(&adb, &serial, &apk) {
+                if name == pkg {
+                    found.store(true, AtomicOrdering::Relaxed);
+                    let _ = tx.send(apk);
+                    return;
+                }
+            }
+        }));
+    }
+    drop(tx);
+    let hit = rx.recv_timeout(std::time::Duration::from_secs(120)).ok();
+    for w in workers {
+        let _ = w.join();
+    }
+    Ok(hit)
 }
 
 pub fn is_system_package(adb: &str, serial: &str, pkg: &str) -> Result<bool, String> {
@@ -820,7 +860,7 @@ esac
 
         // 找不到 apk 时给出可操作的提示，而不是只丢一句 NameNotFoundException。
         let err = restore_pkg(&adb, "S1", "com.unknown.pkg").unwrap_err();
-        assert!(err.contains("预装目录里也没找到"), "{err}");
+        assert!(err.contains("机器上也没有 com.unknown.pkg 的安装包"), "{err}");
         let _ = std::fs::remove_file(&adb);
     }
 
@@ -857,3 +897,4 @@ esac
         assert!(err.contains("出错了"), "{err}");
     }
 }
+

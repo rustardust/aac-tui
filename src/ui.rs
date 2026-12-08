@@ -101,7 +101,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
-    let status_style = if app.status.contains("失败")
+    // 失败提示压过轮询消息，直到用户按下一个键。
+    let status = app.last_error.clone().unwrap_or_else(|| app.status.clone());
+    let status_style = if app.last_error.is_some() || app.status.contains("失败")
         || app.status.contains("错误")
         || app.status.contains("不可用")
         || app.status.contains("没找到")
@@ -125,7 +127,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Tab::UserPkgs => "y 厂商预装/手动安装 · d 停用 · e 启用 · o/Enter 菜单 · / 搜索 · r 重读 · F5 刷新 adb",
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
-    f.render_widget(Paragraph::new(app.status.clone()).style(status_style), cols[0]);
+    f.render_widget(Paragraph::new(status).style(status_style), cols[0]);
     f.render_widget(
         Paragraph::new(hint).alignment(Alignment::Right).style(Style::default().fg(DIM)),
         cols[1],
@@ -591,8 +593,8 @@ fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
             Row::new(vec![
                 label_cell(app, &item.pkg, 18),
                 Cell::from(item.pkg.clone()),
-                Cell::from(if item.missing {
-                    "已卸载"
+                Cell::from(if item.missing && !item.source_known {
+                    "未知"
                 } else if item.manual {
                     "手动安装"
                 } else {
@@ -913,7 +915,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             );
         }
         Modal::Actions { pkg, note, system, status, sel, .. } => {
-            let items = app.action_menu(*status, *system);
+            let items = app.action_menu(pkg, *status, *system);
             let h = (items.len() as u16 + 6).clamp(8, area.height);
             let rect = centered(area, 64, h);
             f.render_widget(Clear, rect);
