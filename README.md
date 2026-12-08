@@ -54,6 +54,10 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 「状态」列的「出厂停用」= 厂商预装就关着的包（Android 的 `enabled=2` / `4`），
 和本程序用 `pm disable-user` 关掉的（`enabled=3`）分开显示，免得回滚时搞混。
 用户/本程序停用的（`enabled=3`）在发现页显示为「用户停用」。
+
+「恢复」先跑 `cmd package install-existing`；预装包（`/product/preinstall/<产品名>/*.apk`，
+很多国内预装 App 都是这种）在这一代系统上不进 PackageManager，卸载后 `install-existing`
+会报 `NameNotFoundException`，程序会自动回预装目录用原 APK `pm install -r` 重装一次。
 选设备 / 刷新包列表时自动检测一次；包筛选页或发现页按 `t` 可重测，
 检测完会自动跳到「发现」页、只列出这些包；发现页按 `y` 在
 「全部 → 出厂停用 → 用户停用」之间循环。

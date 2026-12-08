@@ -435,7 +435,51 @@ pub fn restore_pkg(adb: &str, serial: &str, pkg: &str) -> Result<String, String>
     if !valid_pkg(pkg) {
         return Err("包名不合法".to_string());
     }
-    shell(adb, serial, &format!("cmd package install-existing --user 0 {pkg}"))
+    let out = shell(adb, serial, &format!("cmd package install-existing --user 0 {pkg}"));
+    let Err(err) = out else {
+        return out;
+    };
+    // 预装包（/product/preinstall/<产品名>/<产品名>.apk）在这一代系统上不进 PackageManager，
+    // `pm uninstall --user 0` 卸载后 install-existing 找不到它，只能拿原 APK 重装一次；
+    // 不兜这一步，用户卸载预装 App 后就「恢复失败」，日志里只有 NameNotFoundException。
+    if !package_missing(&err) {
+        return Err(err);
+    }
+    let Some(apk) = preinstall_apk(adb, serial, pkg)? else {
+        return Err(format!("{err}；预装目录里也没找到 {pkg} 的 apk，可能需要恢复出厂/刷官方固件"));
+    };
+    let out = shell(adb, serial, &format!("pm install -r --user 0 {apk}"))?;
+    Ok(format!("{out}；已从预装目录 {apk} 重新安装"))
+}
+
+/// install-existing 报「这个包不存在」的几种写法。
+fn package_missing(err: &str) -> bool {
+    err.contains("NameNotFoundException")
+        || err.contains("doesn't exist")
+        || err.contains("Unknown package")
+        || err.contains("not installed for")
+}
+
+/// 在预装目录里找这个包的 apk。目录名常是产品名（PrcCompass）而不是包名，
+/// 所以按包名最后一段做宽松匹配，命中多个取第一个。
+fn preinstall_apk(adb: &str, serial: &str, pkg: &str) -> Result<Option<String>, String> {
+    let Some(seg) = pkg.rsplit('.').next() else {
+        return Ok(None);
+    };
+    if seg.len() < 3 {
+        return Ok(None);
+    }
+    let out = shell(
+        adb,
+        serial,
+        &format!(
+            "find /product/preinstall /oem/preinstall /data/preinstall -maxdepth 2 -iname '*{seg}*.apk' 2>/dev/null || true"
+        ),
+    )?;
+    Ok(out
+        .lines()
+        .map(|l| l.trim().to_string())
+        .find(|l| l.ends_with(".apk")))
 }
 
 pub fn is_system_package(adb: &str, serial: &str, pkg: &str) -> Result<bool, String> {
@@ -655,6 +699,44 @@ esac
         // 2 = 停用（厂商预置）、4 = 用到时才启用，都算出厂停用；3 是我们自己关的。
         assert_eq!(factory, vec!["com.a".to_string(), "com.c".to_string()]);
         assert_eq!(by_user, vec!["com.b".to_string()]);
+        let _ = std::fs::remove_file(&adb);
+    }
+
+    #[test]
+    fn restore_falls_back_to_preinstall_apk() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("aac-fake-adb-preinst-{nanos}"));
+        let script = r#"#!/bin/sh
+case "$*" in
+  *"install-existing"*)
+    echo "android.content.pm.PackageManager\$NameNotFoundException: Package doesn't exist" >&2
+    exit 1 ;;
+  *"find /product/preinstall"*)
+    case "$*" in
+      *compass*) echo "/product/preinstall/PrcCompass/PrcCompass.apk" ;;
+    esac ;;
+  *"pm install -r --user 0 /product/preinstall/PrcCompass/PrcCompass.apk"*)
+    echo "Success" ;;
+  *) exit 1 ;;
+esac
+"#;
+        std::fs::write(&path, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&path).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&path, perm).unwrap();
+        let adb = path.to_string_lossy().to_string();
+
+        let out = restore_pkg(&adb, "S1", "com.motorola.cn.compass").unwrap();
+        assert!(out.contains("Success"), "{out}");
+        assert!(out.contains("PrcCompass.apk"), "{out}");
+
+        // 找不到 apk 时给出可操作的提示，而不是只丢一句 NameNotFoundException。
+        let err = restore_pkg(&adb, "S1", "com.unknown.pkg").unwrap_err();
+        assert!(err.contains("预装目录里也没找到"), "{err}");
         let _ = std::fs::remove_file(&adb);
     }
 
