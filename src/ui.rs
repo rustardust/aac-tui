@@ -195,10 +195,24 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &App) {
                 )));
             }
         }
-        None => lines.push(Line::from(Span::styled(
-            "等待设备状态（按 s 重读 status-json）…",
-            Style::default().fg(DIM),
-        ))),
+        None => {
+            // 没插手机的时候别一直吊在「等待…」，直接说清怎么办。
+            if app.devices.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "没有在线设备：插上 USB、在手机上允许调试后按 s 重试。",
+                    Style::default().fg(WARN),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "没有手机也能看记录（7）和装 APK（6）。",
+                    Style::default().fg(DIM),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "正在读设备状态（按 s 重读 status-json）…",
+                    Style::default().fg(DIM),
+                )));
+            }
+        }
     }
     f.render_widget(Paragraph::new(lines), inner);
 }
