@@ -80,7 +80,8 @@ pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
     writeln!(f, "{line}").map_err(|e| format!("写 {}：{e}", path.display()))
 }
 
-/// 显示宽度（CJK 记 2），用于对齐。
+
+/// 显示宽度：中日韩字符算 2，其它算 1。
 fn width(s: &str) -> usize {
     s.chars().map(|c| if (c as u32) < 0x2e80 { 1 } else { 2 }).sum()
 }
@@ -104,10 +105,6 @@ fn clip(s: &str, w: usize) -> String {
     out
 }
 
-fn pad(s: &str, w: usize) -> String {
-    let s = clip(s, w);
-    format!("{s}{}", " ".repeat(w.saturating_sub(width(&s))))
-}
 
 /// 文件名里只留安全字符，空格保留（用户要求「时间 机型 序列号」这种可读名字）。
 fn file_safe(s: &str) -> String {
@@ -177,22 +174,22 @@ pub fn export_receipt(
         out.push_str("  （无）\n");
     }
     for e in &mine {
-        // 带上完整日期：一份回执可能跨好几天，只写 HH:MM:SS 会分不清哪天的操作。
+        // 日期单独一行、操作一行：一份回执可能跨好几天，挤在一起看不清。
+        out.push_str(&format!("  {}\n", e.ts));
         let mut line = format!(
-            "  {}  {}  {}  {}{}",
-            pad(&e.ts, 19),
-            pad(e.stage_label(), 8),
-            pad(e.action_label(), 14),
-            pad(&e.pkg, 40),
+            "    {} · {} · {} · {}",
+            e.stage_label(),
+            e.action_label(),
+            clip(&e.pkg, 48),
             if e.ok { "成功" } else { "失败" }
         );
         if !e.prev.is_empty() || !e.now.is_empty() {
-            line.push_str(&format!("  {} → {}", e.prev, e.now));
+            line.push_str(&format!(" · {} → {}", e.prev, e.now));
         }
         // 备注只在带来额外信息时才写（例如失败原因），别和「变化」重复一遍。
         let redundant = !e.now.is_empty() && e.note.contains(&e.now);
         if !e.note.is_empty() && !redundant {
-            line.push_str(&format!("  （{}）", e.note));
+            line.push_str(&format!(" · {}", clip(&e.note, 80)));
         }
         out.push_str(&line);
         out.push('\n');
@@ -205,14 +202,14 @@ pub fn export_receipt(
         out.push_str("  （这次没有跑「流程」页的步骤）\n");
     }
     for e in &flow {
+        out.push_str(&format!("  {}\n", e.ts));
         let mut line = format!(
-            "  {}  {}  {}",
-            pad(&e.ts, 19),
-            pad(&e.pkg, 26),
+            "    {} · {}",
+            clip(&e.pkg, 48),
             if e.ok { "成功" } else { "失败" }
         );
         if !e.note.is_empty() {
-            line.push_str(&format!("  （{}）", e.note));
+            line.push_str(&format!(" · {}", clip(&e.note, 80)));
         }
         out.push_str(&line);
         out.push('\n');
