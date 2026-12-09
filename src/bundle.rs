@@ -63,6 +63,18 @@ pub fn apks_dir() -> Result<PathBuf, String> {
     Ok(state_dir()?.join("apks"))
 }
 
+/// 批量安装目录：自己往里丢 apk / apks 就行，「装 APK」页会列出来。
+/// 想换地方就设 AAC_BATCH_DIR。
+pub fn batch_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("AAC_BATCH_DIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return Ok(dir);
+        }
+    }
+    Ok(home()?.join("Downloads").join("aac-tui-apks"))
+}
+
 /// 解包后的引擎目录；内容没变就复用已有目录。
 pub fn ensure_engine() -> Result<PathBuf, String> {
     ensure_engine_in(&ENGINE, ENGINE_HASH, &data_dir()?, PRUNE_AGE)

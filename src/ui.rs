@@ -123,11 +123,13 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             "Space 选 · o 操作 · d 停用 · e 启用 · f 筛选 · t 检测出厂停用 · Esc 停止批量 · l 表单 · F5 刷新"
         }
         Tab::Journal => {
-            "Space 勾选 · a 全选 · r 回滚 · M 导出回执 · v 关开发者模式 · R 重载 · ? 帮助"
+            "Enter 回滚这一条 · Space 勾选 · a 全选 · r 回滚勾选 · M 导出回执 · v 关开发者模式 · R 重载"
         }
         Tab::Discover => "o 操作 · d/e 停用启用 · y 全部/出厂停用/用户停用 · Esc 回全部 · t 重测 · a 加表单 · i 加表单 · Enter 详情 · / 搜索",
         Tab::UserPkgs => "y 厂商预装/手动安装 · d 停用 · e 启用 · o/Enter 菜单 · / 搜索 · r 重读 · F5 刷新 adb",
-        Tab::Apk => "Enter 安装选中的 APK · / 搜索 · r 重扫目录 · 目录里放 apk 就会出现在这里",
+        Tab::Apk => {
+            "Enter 装这一个 · a 全部装一遍 · / 搜索 · r 重扫 · 批量的放 ~/Downloads/aac-tui-apks"
+        }
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
     f.render_widget(Paragraph::new(status).style(status_style), cols[0]);
@@ -580,8 +582,9 @@ fn draw_apk(f: &mut Frame, area: Rect, app: &mut App) {
     if app.apktab.items.is_empty() {
         let text = "没有可安装的 APK。
 
-打包下载的 apk 放进 ~/Downloads 或 ~/桌面，再按 r；
-从手机上卸载的包会自动备份到 ~/.local/state/aac-tui/apks/<序列号>/，也列在这里。";
+批量目录 ~/Downloads/aac-tui-apks（apk 或 apks 都认）：把文件丢进去、按 r 刷新，
+按 a 一个个装完；从手机上卸载的包会自动备份到
+~/.local/state/aac-tui/apks/<序列号>/，也一起列在这里。";
         f.render_widget(Paragraph::new(text).style(Style::default().fg(DIM)), inner);
         return;
     }
@@ -1144,11 +1147,12 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  / 搜索包名 · r 重读 · 这里只是列出，不改「包筛选」的表单"),
                 Line::raw(""),
                 Line::styled(
-                    "安装 APK（列表来自本机备份目录、~/Downloads、~/桌面）",
+                    "安装 APK（列表来自备份目录、批量目录 ~/Downloads/aac-tui-apks、~/Downloads、~/桌面）",
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
-                Line::raw("  Enter             安装选中的 APK（adb install -r，确认框里写清路径）"),
-                Line::raw("  / 搜索文件名或包名 · r 重扫目录"),
+                Line::raw("  Enter             安装选中的 APK（adb install -r；.apks 走 install-multiple）"),
+                Line::raw("  a                 把列出来的全部装一遍（一个接一个，失败不影响后面）"),
+                Line::raw("  / 搜索文件名或包名 · r 重扫目录 · 批量目录 ~/Downloads/aac-tui-apks"),
                 Line::raw("  卸载包之前程序会先把安装包备份到 apks/<序列号>/，装不回来就靠它"),
                 Line::raw(""),
                 Line::styled(

@@ -603,6 +603,40 @@ pub fn uninstall_with_backup(adb: &str, serial: &str, pkg: &str) -> Result<Strin
 }
 
 /// 安装本地 APK 文件（`adb install -r`）。
+/// 装任何本地文件：`.apk` 直接装，`.apks`（zip 分包）先解出来再 `install-multiple`。
+pub fn install_any(adb: &str, serial: &str, path: &std::path::Path) -> Result<String, String> {
+    let is_bundle = path
+        .extension()
+        .map(|x| x.eq_ignore_ascii_case("apks") || x.eq_ignore_ascii_case("xapk") || x.eq_ignore_ascii_case("apkm"))
+        == Some(true);
+    if !is_bundle {
+        return install_apk_file(adb, serial, path);
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "aac-apks-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let files = crate::labels::extract_apks(path, &tmp)?;
+    let mut cmd = Command::new(adb);
+    cmd.args(["-s", serial, "install-multiple", "-r", "--user", "0"]);
+    for f in &files {
+        cmd.arg(f);
+    }
+    let (ok, stdout, stderr) = output_with_timeout(&mut cmd, "adb install-multiple", ADB_TIMEOUT * 5)?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let out = String::from_utf8_lossy(&stdout).into_owned();
+    let err = String::from_utf8_lossy(&stderr).into_owned();
+    if ok && out.contains("Success") {
+        return Ok(format!("分包 {} 个，Success", files.len()));
+    }
+    let msg = if err.trim().is_empty() { out.trim().to_string() } else { err.trim().to_string() };
+    Err(if msg.is_empty() { "adb install-multiple 失败".to_string() } else { msg })
+}
+
 pub fn install_apk_file(
     adb: &str,
     serial: &str,
@@ -998,5 +1032,6 @@ esac
         assert!(err.contains("出错了"), "{err}");
     }
 }
+
 
 

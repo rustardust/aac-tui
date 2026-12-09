@@ -514,6 +514,11 @@ pub struct App {
     /// 卸载后包就查不到了，靠这份缓存把「来源」标对。
     pub sources: HashMap<String, bool>,
     /// 最近一次失败的提示：停在状态栏里，直到用户按下一个键（免得被轮询消息顶掉）。
+    /// 批量安装的排队（「装 APK」页按 a）：装完一个自动接着下一个。
+    pub install_queue: Vec<PathBuf>,
+    pub install_total: usize,
+    pub install_ok: usize,
+    pub install_fail: usize,
     pub last_error: Option<String>,
     /// 状态栏文案是第几拍设的：后台轮询的统计信息别盖掉刚做完的操作结果。
     pub status_tick: u64,
@@ -602,6 +607,10 @@ impl App {
                 latest: HashMap::new(),
             },
             sources: HashMap::new(),
+            install_queue: Vec::new(),
+            install_total: 0,
+            install_ok: 0,
+            install_fail: 0,
             last_error: None,
             status_tick: 0,
             userpk: UserPkTab {
@@ -1313,16 +1322,29 @@ impl App {
                     {
                         let dir = dir.join(crate::labels::file_safe(&serial));
                         let _ = std::fs::create_dir_all(&dir);
-                        let dest = dir.join(format!("{pkg}.apk"));
+                        // 保留原扩展名：.apks 是分包 zip，改名成 .apk 就再也装不上了。
+                        let ext = path
+                            .extension()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "apk".to_string());
+                        let dest = dir.join(format!("{pkg}.{ext}"));
                         if !dest.is_file() {
                             let _ = std::fs::copy(&path, &dest);
                         }
                     }
+                    self.install_ok += 1;
+                    self.status_tick = self.tick;
                     self.refresh_packages();
-                    self.scan_apks();
+                    if self.install_queue.is_empty() {
+                        self.scan_apks();
+                    }
                 } else {
                     let short: String = msg.replace('\n', " ").chars().take(90).collect();
+                    self.install_fail += 1;
                     self.last_error = Some(format!("安装 {name} 失败：{short}"));
+                }
+                if !self.install_queue.is_empty() || self.install_total > 0 {
+                    self.next_install();
                 }
             }
             Msg::Error(e) => {
@@ -1891,6 +1913,9 @@ impl App {
         if let (Some(serial), Ok(dir)) = (&self.serial, crate::bundle::apks_dir()) {
             out.push((dir.join(crate::labels::file_safe(serial)), "备份"));
         }
+        if let Ok(dir) = crate::bundle::batch_dir() {
+            out.push((dir, "批量"));
+        }
         if let Ok(home) = crate::bundle::home() {
             out.push((home.join("Downloads"), "下载"));
             out.push((home.join("桌面"), "桌面"));
@@ -1903,6 +1928,10 @@ impl App {
         let mut items: Vec<LocalApk> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for (dir, source) in self.apks_dirs() {
+            if source == "批量" {
+                // 第一次进来把目录建出来，省得用户自己找路径。
+                let _ = std::fs::create_dir_all(&dir);
+            }
             let Ok(rd) = std::fs::read_dir(&dir) else {
                 continue;
             };
@@ -1910,7 +1939,11 @@ impl App {
                 .flatten()
                 .filter_map(|e| {
                     let path = e.path();
-                    if path.extension().map(|x| x.eq_ignore_ascii_case("apk")) != Some(true) {
+                    let ext = path
+                        .extension()
+                        .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !matches!(ext.as_str(), "apk" | "apks" | "xapk" | "apkm") {
                         return None;
                     }
                     let md = e.metadata().ok()?;
@@ -1978,8 +2011,61 @@ impl App {
                 self.apktab.loaded = false;
                 self.scan_apks();
             }
+            KeyCode::Char('a') => self.install_all(),
             _ => {}
         }
+    }
+
+    /// 把当前列出来的（搜索结果也算）全部装一遍，装完一个自动下一个。
+    fn install_all(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .apktab
+            .visible()
+            .iter()
+            .filter_map(|&i| self.apktab.items.get(i).map(|it| it.path.clone()))
+            .collect();
+        if paths.is_empty() {
+            self.status = "没有可装的 APK".to_string();
+            return;
+        }
+        if self.busy() {
+            self.status = "有任务在跑，等它结束".to_string();
+            return;
+        }
+        self.install_ok = 0;
+        self.install_fail = 0;
+        self.install_total = paths.len();
+        self.install_queue = paths;
+        self.status = format!("批量安装：共 {} 个", self.install_queue.len());
+        self.status_tick = self.tick;
+        self.next_install();
+    }
+
+    fn next_install(&mut self) {
+        if self.install_queue.is_empty() {
+            if self.install_total > 0 {
+                let (ok, fail) = (self.install_ok, self.install_fail);
+                self.status = format!("批量安装结束：成功 {ok}，失败 {fail}");
+                self.status_tick = self.tick;
+                self.log(format!("批量安装结束：成功 {ok}，失败 {fail}"));
+                if fail > 0 {
+                    // 汇总 + 最后一条失败原因，一起挂在状态栏（按任意键清掉）。
+                    self.last_error = Some(format!(
+                        "批量安装结束：成功 {ok}，失败 {fail}；失败原因见日志（{fail} 条）"
+                    ));
+                }
+                self.install_total = 0;
+            }
+            return;
+        }
+        let path = self.install_queue.remove(0);
+        let left = self.install_queue.len();
+        self.log(format!(
+            "▶ 安装 {}（还剩 {} 个排队）",
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            left
+        ));
+        self.install_apk(path);
     }
 
     fn apk_search_key(&mut self, code: KeyCode) {
@@ -2639,6 +2725,7 @@ impl App {
                 self.journal.checked.clear();
                 self.status = "已清空勾选".to_string();
             }
+            KeyCode::Enter => self.ask_rollback_one(),
             KeyCode::Char('r') => self.ask_rollback(),
             KeyCode::Char('R') => {
                 self.reload_journal();
@@ -3334,6 +3421,45 @@ impl App {
                 .to_string();
             return;
         }
+        self.confirm_rollback(items);
+    }
+
+    /// 光标所在那一条，直接回滚（不用先按空格勾选）。
+    fn ask_rollback_one(&mut self) {
+        if self.busy() {
+            self.status = "有任务在跑，等它结束".to_string();
+            return;
+        }
+        let view = self.journal_view();
+        let Some(&idx) = view.get(self.journal.sel) else {
+            return;
+        };
+        let entry = &self.journal.entries[idx];
+        let act = match entry.rollback_action() {
+            Some("enable") => BulkAction::Enable,
+            Some("restore") => BulkAction::Restore,
+            _ => {
+                self.status = format!("{} 这一条不是停用/卸载，没有可回滚的动作", entry.pkg);
+                return;
+            }
+        };
+        if !entry.ok {
+            self.status = format!("{} 这一条当时就失败了，没有可回滚的动作", entry.pkg);
+            return;
+        }
+        if self.serial.as_deref() != Some(entry.serial.as_str()) {
+            self.status = format!("这条记录属于 {}，先把设备切过去", entry.serial);
+            return;
+        }
+        if !self.rollbackable(idx) {
+            self.status = format!("{} 之后还有新记录，先回滚更新的那条", entry.pkg);
+            return;
+        }
+        let pkg = entry.pkg.clone();
+        self.confirm_rollback(vec![(pkg, act)]);
+    }
+
+    fn confirm_rollback(&mut self, items: Vec<(String, BulkAction)>) {
         let mut lines = vec![format!("将对 {} 个包执行还原：", items.len())];
         for (p, act) in items.iter().take(12) {
             lines.push(format!("  {p}  → {}", act.label()));
@@ -3342,8 +3468,10 @@ impl App {
             lines.push(format!("  … 另有 {} 个", items.len() - 12));
         }
         lines.push(String::new());
-        lines.push("停用会用 pm enable，卸载会用 install-existing；回滚也追加记录，历史不丢。"
-            .to_string());
+        lines.push(
+            "停用会用 pm enable；卸载先用本地备份的 APK 重装，没有备份才试 install-existing。回滚也追加记录，历史不丢。"
+                .to_string(),
+        );
         lines.push("按 y 确认，Esc 取消。".to_string());
 
         self.modal = Some(Modal::Confirm {

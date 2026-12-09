@@ -139,6 +139,31 @@ fn local_entry(path: &std::path::Path, entry: &Entry) -> Result<Vec<u8>, String>
 
 /// 本地 APK 的（包名, 应用名），用来在「安装 APK」页认人。读不出来就返回 None。
 pub fn local_apk_info(path: &std::path::Path) -> Option<(String, Option<String>)> {
+    // .apks/.xapk/.apkm 是 zip 套 zip：把里面的 base.apk 落到临时文件再读。
+    let ext = path
+        .extension()
+        .map(|x| x.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "apks" | "xapk" | "apkm") {
+        let entries = local_entries(path).ok()?;
+        let key = entries
+            .keys()
+            .find(|k| k.to_ascii_lowercase().ends_with("base.apk"))
+            .cloned()?;
+        let data = local_entry(path, entries.get(&key)?).ok()?;
+        let tmp = std::env::temp_dir().join(format!(
+            "aac-base-{}-{}.apk",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&tmp, &data).ok()?;
+        let info = local_apk_info(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        return info;
+    }
     let entries = local_entries(path).ok()?;
     let man = entries.get("AndroidManifest.xml")?;
     let xml = local_entry(path, man).ok()?;
@@ -641,3 +666,24 @@ mod tests {
 }
 
 
+
+/// 把 `.apks`（zip：base + split）里的所有 `.apk` 取出来，供 `adb install-multiple` 用。
+pub fn extract_apks(path: &std::path::Path, out_dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let entries = local_entries(path)?;
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}：{e}", out_dir.display()))?;
+    let mut out = Vec::new();
+    for (name, entry) in entries.iter() {
+        if !name.to_ascii_lowercase().ends_with(".apk") {
+            continue;
+        }
+        let data = local_entry(path, entry)?;
+        let file_name = name.rsplit('/').next().unwrap_or(name.as_str());
+        let dest = out_dir.join(file_name);
+        std::fs::write(&dest, &data).map_err(|e| format!("{}：{e}", dest.display()))?;
+        out.push(dest);
+    }
+    if out.is_empty() {
+        return Err(format!("{} 里没有 .apk", path.display()));
+    }
+    Ok(out)
+}

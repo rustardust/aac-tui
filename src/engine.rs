@@ -733,7 +733,7 @@ mod tests {
 /// 安装一个本地 APK 文件（在后台跑，界面不卡）。
 pub fn spawn_install(adb_bin: String, serial: String, path: PathBuf, tx: Sender<Msg>) {
     thread::spawn(move || {
-        let result = adb::install_apk_file(&adb_bin, &serial, &path);
+        let result = adb::install_any(&adb_bin, &serial, &path);
         let (ok, msg) = match result {
             Ok(out) => (true, out),
             Err(e) => (false, e),
