@@ -1,6 +1,6 @@
 [package]
 name = "aac-tui"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "肉呆去广告 · 终端界面：跑 AAC 流程、按表单筛选并停用包、记录可回滚"
 

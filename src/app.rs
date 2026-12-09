@@ -696,6 +696,30 @@ impl App {
         app
     }
 
+    /// 「流程」页每跑完一步就写一条记录（stage=流程，pkg 存步骤名），
+    /// 这样回执里能看出这次到底跑了哪些步骤、成功还是失败。
+    fn journal_step(&mut self, title: &str, ok: bool, note: String) {
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
+        let entry = journal::Entry {
+            ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            serial,
+            pkg: title.to_string(),
+            stage: "流程".to_string(),
+            action: "step".to_string(),
+            ok,
+            prev: String::new(),
+            now: String::new(),
+            note,
+        };
+        if let Err(e) = journal::append(&self.journal_path, &entry) {
+            self.log(format!("写记录失败：{e}"));
+            return;
+        }
+        self.reload_journal();
+    }
+
     fn log(&mut self, line: impl Into<String>) {
         self.flow.log.push_back(line.into());
         while self.flow.log.len() > 4000 {
@@ -901,7 +925,16 @@ impl App {
                             .get(idx)
                             .map(|s| s.title)
                             .unwrap_or("?");
-                        if let Some(reason) = self.flow_stopped.take() {
+                        let stopped = self.flow_stopped.take();
+                        let ok = code == 0 && stopped.is_none();
+                        // 回执里要能看到「流程」页跑过什么，所以每一步也进 journal。
+                        let note = match (&stopped, code) {
+                            (Some(reason), _) => reason.clone(),
+                            (None, 0) => String::new(),
+                            (None, c) => format!("退出码 {c}"),
+                        };
+                        self.journal_step(title, ok, note);
+                        if let Some(reason) = stopped {
                             let reason = if reason.contains("中止") {
                                 reason
                             } else {

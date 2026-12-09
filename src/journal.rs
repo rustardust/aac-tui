@@ -33,6 +33,7 @@ impl Entry {
             "uninstall" => "卸载",
             "uninstall-keep" => "卸载保留数据",
             "restore" => "恢复",
+            "step" => "执行步骤",
             "lock" => "卸载锁定开",
             "unlock" => "卸载锁定关",
             _ => "?",
@@ -84,8 +85,28 @@ fn width(s: &str) -> usize {
     s.chars().map(|c| if (c as u32) < 0x2e80 { 1 } else { 2 }).sum()
 }
 
+/// 太长的列就截断加「…」，免得一行跑飞、把后面的「成功/失败」挤没。
+fn clip(s: &str, w: usize) -> String {
+    if width(s) <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = if (ch as u32) < 0x2e80 { 1 } else { 2 };
+        if used + cw + 1 > w {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
 fn pad(s: &str, w: usize) -> String {
-    format!("{s}{}", " ".repeat(w.saturating_sub(width(s))))
+    let s = clip(s, w);
+    format!("{s}{}", " ".repeat(w.saturating_sub(width(&s))))
 }
 
 /// 文件名里只留安全字符，空格保留（用户要求「时间 机型 序列号」这种可读名字）。
@@ -134,7 +155,7 @@ pub fn export_receipt(
     let ok = mine.iter().filter(|e| e.ok).count();
     let fail = mine.len() - ok;
     let mut out = String::new();
-    out.push_str("aac-tui 操作回执\n");
+    out.push_str("操作回执\n");
     out.push_str(&format!("机型：{name}\n"));
     out.push_str(&format!("序列号：{serial}\n"));
     out.push_str(&format!(
@@ -156,12 +177,12 @@ pub fn export_receipt(
         out.push_str("  （无）\n");
     }
     for e in &mine {
-        let time = e.ts.split_once(' ').map(|(_, t)| t).unwrap_or(&e.ts);
+        // 带上完整日期：一份回执可能跨好几天，只写 HH:MM:SS 会分不清哪天的操作。
         let mut line = format!(
             "  {}  {}  {}  {}{}",
-            pad(time, 8),
+            pad(&e.ts, 19),
             pad(e.stage_label(), 8),
-            pad(e.action_label(), 8),
+            pad(e.action_label(), 14),
             pad(&e.pkg, 40),
             if e.ok { "成功" } else { "失败" }
         );
@@ -177,17 +198,48 @@ pub fn export_receipt(
         out.push('\n');
     }
 
+    // 「流程」页跑的步骤不涉及具体包，单独列一节，省得和包操作混在一起。
+    out.push_str("\n二、流程步骤（「流程」页执行过的）\n");
+    let flow: Vec<&&Entry> = mine.iter().filter(|e| e.stage == "流程").collect();
+    if flow.is_empty() {
+        out.push_str("  （这次没有跑「流程」页的步骤）\n");
+    }
+    for e in &flow {
+        let mut line = format!(
+            "  {}  {}  {}",
+            pad(&e.ts, 19),
+            pad(&e.pkg, 26),
+            if e.ok { "成功" } else { "失败" }
+        );
+        if !e.note.is_empty() {
+            line.push_str(&format!("  （{}）", e.note));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    let mine_pkgs: Vec<&&Entry> = mine.iter().filter(|e| e.stage != "流程").collect();
     let list = |out: &mut String, title: &str, pick: &dyn Fn(&str) -> bool| {
-        let hits: Vec<&&Entry> = mine.iter().filter(|e| pick(&e.action)).collect();
+        let hits: Vec<&&&Entry> = mine_pkgs.iter().filter(|e| pick(&e.action)).collect();
         if hits.is_empty() {
             out.push_str(&format!("  {title}：无\n"));
             return;
         }
-        let pkgs: Vec<&str> = hits.iter().map(|e| e.pkg.as_str()).collect();
+        let mut pkgs: Vec<&str> = Vec::new();
+        for e in &hits {
+            if !pkgs.contains(&e.pkg.as_str()) {
+                pkgs.push(e.pkg.as_str());
+            }
+        }
         let failed = hits.iter().filter(|e| !e.ok).count();
+        let times = if hits.len() > pkgs.len() {
+            format!("，共 {} 次", hits.len())
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "  {title} {} 个{}{}：{}\n",
-            hits.len(),
+            "  {title} {} 个包{times}{}{}：{}\n",
+            pkgs.len(),
             if failed > 0 { "（其中失败 " } else { "" },
             if failed > 0 {
                 format!("{failed} 个）")
@@ -197,14 +249,36 @@ pub fn export_receipt(
             pkgs.join("、")
         ));
     };
-    out.push_str("\n二、合计\n");
+    out.push_str("\n三、合计\n");
     list(&mut out, "停用", &|a| a == "disable");
     list(&mut out, "启用", &|a| a == "enable");
     list(&mut out, "卸载", &|a| a == "uninstall" || a == "uninstall-keep");
     list(&mut out, "其它", &|a| {
         !matches!(a, "disable" | "enable" | "uninstall" | "uninstall-keep")
     });
-    out.push_str("\n  停用/卸载可在「记录」页勾选后一键回滚；本文件每次操作后自动重写。\n");
+    out.push_str(
+        "\n  停用/卸载可在「记录」页回滚（Enter 这一条 / Space 勾选后 r）；本文件每次操作后自动重写。\n",
+    );
+
+    out.push_str("\n免责声明\n");
+    out.push_str(&format!(
+        "  本回执由 aac-tui 自动生成，只记录程序通过 adb 在序列号 {serial} 的设备上执行的操作。\n"
+    ));
+    out.push_str(
+        "  内容以当时的 adb 输出为准，可能因手机系统版本、厂商改动、权限限制而出现延迟、\n",
+    );
+    out.push_str(
+        "  遗漏或不准确之处，不构成对设备状态的保证。停用 / 卸载 / 改通知渠道都有风险，\n",
+    );
+    out.push_str(
+        "  请自行确认每一步是否要保留，并注意「恢复」「回滚」也可能因为系统升级、安装包被删\n",
+    );
+    out.push_str(
+        "  而失败。使用本工具及本回执所产生的一切后果由使用者自行承担。\n",
+    );
+    out.push_str(
+        "  本文件与安装包备份都保存在你自己机器上；不想要了可以直接删除回执和 apks/ 目录。\n",
+    );
 
     std::fs::write(&path, out).map_err(|e| format!("写 {}：{e}", path.display()))?;
     // 只留这一份：清掉同序列号此前带时间戳的、或机型名不一样的旧回执（含旧版 .md）。
