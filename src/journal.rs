@@ -262,15 +262,12 @@ pub fn export_receipt(
 
     out.push_str("\n免责声明\n");
     out.push_str(
-        "  本工具只通过 adb 停用/启用/卸载应用，不 root、不解锁、不刷机、不改系统分区，\n",
+        "  本服务只通过 adb 停用/启用/卸载应用，不 root、不解锁、不刷机、不改系统分区，\n",
     );
     out.push_str(
         "  不影响系统更新与保修。但厂商实现有差异，个别包停用后可能影响某些功能，\n",
     );
-    out.push_str(
-        "  系统与应用自身的广告也可能仍有残留（本工具不保证「零广告」）。\n",
-    );
-    out.push_str("  操作前请自行确认，后果由使用者承担。\n");
+    out.push_str("  可自行根据包名记录恢复。\n");
 
     std::fs::write(&path, out).map_err(|e| format!("写 {}：{e}", path.display()))?;
     // 只留这一份：清掉同序列号此前带时间戳的、或机型名不一样的旧回执（含旧版 .md）。
