@@ -255,10 +255,6 @@ pub fn export_receipt(
     list(&mut out, "其它", &|a| {
         !matches!(a, "disable" | "enable" | "uninstall" | "uninstall-keep")
     });
-    out.push_str(
-        "\n  停用/卸载可在「记录」页回滚（Enter 这一条 / Space 勾选后 r）；本文件每次操作后自动重写。\n",
-    );
-
     out.push_str("\n免责声明\n");
     out.push_str(
         "  本服务只通过 adb 停用/启用/卸载应用，不 root、不解锁、不刷机、不改系统分区，\n",
