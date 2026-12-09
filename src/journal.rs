@@ -169,11 +169,33 @@ pub fn export_receipt(
         _ => out.push_str("记录：0 条\n"),
     }
 
-    out.push_str("\n一、每一步\n");
-    if mine.is_empty() {
+    // 「流程」页跑的步骤不涉及具体包，单独一节放最前面；包操作放「二、操作步」。
+    let flow: Vec<&&Entry> = mine.iter().filter(|e| e.stage == "流程").collect();
+    let ops: Vec<&&Entry> = mine.iter().filter(|e| e.stage != "流程").collect();
+
+    out.push_str("\n一、流程步\n");
+    if flow.is_empty() {
+        out.push_str("  （这次没有跑「流程」页的步骤）\n");
+    }
+    for e in &flow {
+        out.push_str(&format!("  {}\n", e.ts));
+        let mut line = format!(
+            "    {} · {}",
+            clip(&e.pkg, 48),
+            if e.ok { "成功" } else { "失败" }
+        );
+        if !e.note.is_empty() {
+            line.push_str(&format!(" · {}", clip(&e.note, 80)));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    out.push_str("\n二、操作步\n");
+    if ops.is_empty() {
         out.push_str("  （无）\n");
     }
-    for e in &mine {
+    for e in &ops {
         // 日期单独一行、操作一行：一份回执可能跨好几天，挤在一起看不清。
         out.push_str(&format!("  {}\n", e.ts));
         let mut line = format!(
@@ -189,26 +211,6 @@ pub fn export_receipt(
         // 备注只在带来额外信息时才写（例如失败原因），别和「变化」重复一遍。
         let redundant = !e.now.is_empty() && e.note.contains(&e.now);
         if !e.note.is_empty() && !redundant {
-            line.push_str(&format!(" · {}", clip(&e.note, 80)));
-        }
-        out.push_str(&line);
-        out.push('\n');
-    }
-
-    // 「流程」页跑的步骤不涉及具体包，单独列一节，省得和包操作混在一起。
-    out.push_str("\n二、流程步骤（「流程」页执行过的）\n");
-    let flow: Vec<&&Entry> = mine.iter().filter(|e| e.stage == "流程").collect();
-    if flow.is_empty() {
-        out.push_str("  （这次没有跑「流程」页的步骤）\n");
-    }
-    for e in &flow {
-        out.push_str(&format!("  {}\n", e.ts));
-        let mut line = format!(
-            "    {} · {}",
-            clip(&e.pkg, 48),
-            if e.ok { "成功" } else { "失败" }
-        );
-        if !e.note.is_empty() {
             line.push_str(&format!(" · {}", clip(&e.note, 80)));
         }
         out.push_str(&line);
