@@ -436,6 +436,12 @@ pub enum ConfirmAction {
 pub enum InputTarget {
     ChanPath,
     FormPath,
+    /// 无线连接：输入 IP:端口 → `adb connect`
+    WirelessConnect,
+    /// 无线配对第 1 步：输入配对端口 → 接着输入配对码
+    WirelessPairAddr,
+    /// 无线配对第 2 步：6 位配对码
+    WirelessPairCode { addr: String },
 }
 
 pub enum Modal {
@@ -489,6 +495,8 @@ pub struct App {
     pub serial: Option<String>,
     pub devices: Vec<Device>,
     pub device_sel: usize,
+    /// 上次用过的无线地址，下次打开无线连接时预填
+    pub wireless_addr: String,
     pub info: Option<DeviceInfo>,
     pub status: String,
     pub tab: Tab,
@@ -588,6 +596,7 @@ impl App {
             serial: None,
             devices: Vec::new(),
             device_sel: 0,
+            wireless_addr: String::new(),
             info: None,
             status: String::new(),
             tab: Tab::Flow,
@@ -2947,8 +2956,10 @@ impl App {
             Modal::Input { title, mut value, target } => match key.code {
                 KeyCode::Esc => None,
                 KeyCode::Enter => {
+                    // apply_input 可能自己弹下一个框（无线配对第 2 步 / 连接失败重试），
+                    // 所以要把 apply_input 留下的 modal 接回来，而不是无条件 None。
                     self.apply_input(target, value);
-                    None
+                    self.modal.take()
                 }
                 KeyCode::Backspace => {
                     value.pop();
@@ -2984,6 +2995,52 @@ impl App {
                     } else {
                         None
                     }
+                }
+                KeyCode::Char('w') => {
+                    let found = adb::mdns_services(&self.adb_bin)
+                        .into_iter()
+                        .find(|(k, _)| *k == "connect")
+                        .map(|(_, a)| a);
+                    let value = found.clone().unwrap_or_else(|| self.wireless_addr.clone());
+                    if let Some(a) = found {
+                        self.status = format!("mDNS 发现无线调试：{a}");
+                    }
+                    Some(Modal::Input {
+                        title: "无线连接：手机「无线调试」里的 IP:端口".to_string(),
+                        value,
+                        target: InputTarget::WirelessConnect,
+                    })
+                }
+                KeyCode::Char('p') => {
+                    let found = adb::mdns_services(&self.adb_bin)
+                        .into_iter()
+                        .find(|(k, _)| *k == "pair")
+                        .map(|(_, a)| a);
+                    Some(Modal::Input {
+                        title: "无线配对 1/2：手机「使用配对码配对设备」里的 IP:端口".to_string(),
+                        value: found.unwrap_or_default(),
+                        target: InputTarget::WirelessPairAddr,
+                    })
+                }
+                KeyCode::Char('d') => {
+                    if let Some(d) = self.devices.get(self.device_sel) {
+                        if d.serial.contains(':') {
+                            let serial = d.serial.clone();
+                            self.refresh_devices();
+                            self.status = match adb::disconnect_wireless(&self.adb_bin, &serial) {
+                                Ok(_) => format!("已断开无线设备：{serial}"),
+                                Err(e) => format!("断开失败：{e}"),
+                            };
+                            if self.serial.as_deref() == Some(serial.as_str()) {
+                                self.serial = None;
+                                self.info = None;
+                            }
+                        } else {
+                            self.status =
+                                "选中的是 USB 设备，只能断开无线设备（序列号是 IP:端口）".to_string();
+                        }
+                    }
+                    Some(Modal::Devices)
                 }
                 KeyCode::Char('r') => {
                     self.refresh_devices();
@@ -3082,6 +3139,81 @@ impl App {
                     }
                     Err(e) => self.status = e,
                 }
+            }
+            InputTarget::WirelessConnect => {
+                let addr = match adb::normalize_wireless_addr(&value, Some("5555")) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.status = e;
+                        return;
+                    }
+                };
+                self.wireless_addr = addr.clone();
+                match adb::connect_wireless(&self.adb_bin, &addr) {
+                    Ok(msg) => {
+                        self.refresh_devices();
+                        let state = self
+                            .devices
+                            .iter()
+                            .find(|d| d.serial == addr)
+                            .map(|d| d.state.clone());
+                        if state.as_deref() == Some("device") {
+                            self.select_device(addr.clone());
+                            self.status = format!("无线已连接并选中：{addr}");
+                        } else {
+                            self.status = match state {
+                                Some(s) => format!("{addr}：{s}"),
+                                None => format!(
+                                    "{msg} · 但设备列表里没有 {addr}（手机「无线调试」开了吗？端口对吗？）"
+                                ),
+                            };
+                            self.modal = Some(Modal::Devices);
+                        }
+                    }
+                    Err(e) => {
+                        self.status = format!("无线连接失败：{e}");
+                        self.modal = Some(Modal::Input {
+                            title: "无线连接（重试）：手机「无线调试」里的 IP:端口".to_string(),
+                            value,
+                            target: InputTarget::WirelessConnect,
+                        });
+                    }
+                }
+            }
+            InputTarget::WirelessPairAddr => {
+                let addr = match adb::normalize_wireless_addr(&value, None) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.status = e;
+                        return;
+                    }
+                };
+                self.modal = Some(Modal::Input {
+                    title: format!("无线配对 2/2：手机弹窗上的 6 位配对码（{addr}）"),
+                    value: String::new(),
+                    target: InputTarget::WirelessPairCode { addr },
+                });
+            }
+            InputTarget::WirelessPairCode { addr } => {
+                let code: String = value.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+                if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+                    self.status = "配对码是手机弹窗上的 6 位数字".to_string();
+                    self.modal = Some(Modal::Input {
+                        title: format!("无线配对 2/2：手机弹窗上的 6 位配对码（{addr}）"),
+                        value,
+                        target: InputTarget::WirelessPairCode { addr },
+                    });
+                    return;
+                }
+                match adb::pair_wireless(&self.adb_bin, &addr, &code) {
+                    Ok(_) => {
+                        self.status = format!(
+                            "已配对 {addr} · 接着按 w 用「无线调试」的 IP:端口 连接（配对端口 ≠ 连接端口）"
+                        );
+                    }
+                    Err(e) => self.status = format!("配对失败：{e}"),
+                }
+                self.modal = Some(Modal::Devices);
             }
         }
     }

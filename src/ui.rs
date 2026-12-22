@@ -963,7 +963,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
         }
         Modal::Devices => {
             let h = (app.devices.len() as u16 + 4).clamp(6, area.height);
-            let rect = centered(area, 60, h);
+            let rect = centered(area, 68, h);
             f.render_widget(Clear, rect);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -974,7 +974,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             let parts = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(inner);
             if app.devices.is_empty() {
                 f.render_widget(
-                    Paragraph::new("没有设备。插 USB、开 USB 调试，按 r 重新扫描。")
+                    Paragraph::new("没有设备。插 USB 并开 USB 调试，或按 w 无线连接、p 配对，按 r 重扫。")
                         .style(Style::default().fg(WARN)),
                     parts[0],
                 );
@@ -1000,7 +1000,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 f.render_stateful_widget(list, parts[0], &mut state);
             }
             f.render_widget(
-                Paragraph::new("↑↓ 选 · Enter 确认 · r 重新扫描 · Esc 关闭")
+                Paragraph::new("↑↓ 选 · Enter 确认 · w 无线连接 · p 配对 · d 断开无线 · r 重扫 · Esc 关闭")
                     .style(Style::default().fg(DIM)),
                 parts[1],
             );
@@ -1110,7 +1110,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             let text = vec![
                 Line::styled("全局", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  1~7 或 Tab        切换页面        ? 帮助    q 退出"),
-                Line::raw("  D                 重新扫描设备"),
+                Line::raw("  D                 设备列表（Enter 选；w 无线连接 · p 无线配对 · d 断开无线 · r 重扫）"),
                 Line::raw("  Esc               中止当前步骤 / 停止批量（手机上的改动不回滚）"),
                 Line::raw("  F5                重启 adb（kill-server → start-server）并重连"),
                 Line::raw(""),

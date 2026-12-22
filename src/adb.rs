@@ -94,6 +94,103 @@ pub fn list_devices(adb: &str) -> Result<Vec<Device>, String> {
     Ok(devices)
 }
 
+/// 从 `adb mdns services` 里挑出无线调试端点，返回 (类型, 地址)：
+/// 类型 `connect` 是「无线调试」显示的连接端口，`pair` 是「使用配对码配对设备」显示的配对端口。
+pub fn mdns_services(adb: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let Ok(text) = run(adb, &["mdns", "services"]) else {
+        return out;
+    };
+    for line in text.lines() {
+        let kind = if line.contains("_adb-tls-connect._tcp") {
+            "connect"
+        } else if line.contains("_adb-tls-pairing._tcp") {
+            "pair"
+        } else {
+            continue;
+        };
+        if let Some(addr) = line.split_whitespace().last() {
+            if addr.contains(':') {
+                out.push((kind, addr.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// 整理用户输入的地址：`192.168.1.5:37000` 这种必填端口；
+/// 连接时允许省略端口，按旧式 `adb tcpip 5555` 补 5555（无线调试的端口是随机五位，需要从手机上抄）。
+pub fn normalize_wireless_addr(input: &str, default_port: Option<&str>) -> Result<String, String> {
+    let mut s = input.trim().to_string();
+    for prefix in ["adb connect ", "adb pair ", "adb "] {
+        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = s[prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+    let s = s
+        .replace('：', ":")
+        .replace([' ', '\t'], "")
+        .trim_end_matches('/')
+        .to_string();
+    if s.is_empty() {
+        return Err("地址为空".to_string());
+    }
+    if s.contains(':') {
+        Ok(s)
+    } else if let Some(port) = default_port {
+        Ok(format!("{s}:{port}"))
+    } else {
+        Err("要写 IP:端口（手机上「无线调试」或配对弹窗里显示的端口）".to_string())
+    }
+}
+
+fn wireless_failed(text: &str) -> bool {
+    let low = text.to_lowercase();
+    low.contains("failed")
+        || low.contains("unable")
+        || low.contains("cannot")
+        || low.contains("refused")
+        || low.contains("timed out")
+        || low.contains("error")
+        || low.contains("invalid")
+        || low.contains("wrong")
+        || low.contains("no route")
+}
+
+/// `adb connect` 失败时退出码常是 0，只能看输出里有没有 failed/unable。
+pub fn connect_wireless(adb: &str, addr: &str) -> Result<String, String> {
+    let text = run(adb, &["connect", addr])?.trim().to_string();
+    if wireless_failed(&text) {
+        return Err(if text.is_empty() { format!("连不上 {addr}") } else { text });
+    }
+    Ok(if text.is_empty() {
+        format!("已连接 {addr}")
+    } else {
+        text
+    })
+}
+
+pub fn pair_wireless(adb: &str, addr: &str, code: &str) -> Result<String, String> {
+    let text = run(adb, &["pair", addr, code])?.trim().to_string();
+    if wireless_failed(&text) {
+        return Err(if text.is_empty() {
+            format!("配对失败 {addr}")
+        } else {
+            text
+        });
+    }
+    Ok(if text.is_empty() {
+        format!("已配对 {addr}")
+    } else {
+        text
+    })
+}
+
+pub fn disconnect_wireless(adb: &str, addr: &str) -> Result<String, String> {
+    Ok(run(adb, &["disconnect", addr])?.trim().to_string())
+}
+
 fn run(adb: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(adb);
     cmd.args(args);
@@ -1030,6 +1127,32 @@ esac
         assert!(!ok);
         let err = String::from_utf8_lossy(&stderr);
         assert!(err.contains("出错了"), "{err}");
+    }
+
+    #[test]
+    fn normalizes_wireless_addr_inputs() {
+        assert_eq!(
+            normalize_wireless_addr("  192.168.1.5:37000 ", None).unwrap(),
+            "192.168.1.5:37000"
+        );
+        assert_eq!(
+            normalize_wireless_addr("adb connect 192.168.1.5：37000/", None).unwrap(),
+            "192.168.1.5:37000"
+        );
+        assert_eq!(
+            normalize_wireless_addr("192.168.1.5", Some("5555")).unwrap(),
+            "192.168.1.5:5555"
+        );
+        assert!(normalize_wireless_addr("192.168.1.5", None).is_err());
+        assert!(normalize_wireless_addr("   ", Some("5555")).is_err());
+    }
+
+    #[test]
+    fn wireless_failure_text_is_detected() {
+        assert!(wireless_failed("failed to connect to '192.168.1.5:37000'"));
+        assert!(wireless_failed("Failed: Unable to start pairing client."));
+        assert!(!wireless_failed("connected to 192.168.1.5:37000"));
+        assert!(!wireless_failed("Successfully paired to 192.168.1.5:37000 [guid=adb-x]"));
     }
 }
 
