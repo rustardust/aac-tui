@@ -3091,7 +3091,7 @@ impl App {
                 BulkAction::Restore => "y = 只恢复这一次（install-existing，预装包会回预装目录重装），不写表单。",
             }
             .to_string(),
-            "a = 顺带加入表单（custom.txt），以后能在「包筛选」里批量处理。".to_string(),
+            "a = 顺带加入表单（custom.txt），以后能在「遥测」里批量处理。".to_string(),
             String::new(),
             "y / Enter 直接执行 · a 执行并加入表单 · Esc 取消".to_string(),
         ];

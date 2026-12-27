@@ -51,10 +51,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let tabs = Tabs::new(vec![
         Line::from(" 1 流程 "),
         Line::from(" 2 前台 "),
-        Line::from(" 3 包筛选 "),
+        Line::from(" 3 遥测 "),
         Line::from(" 4 发现 "),
         Line::from(" 5 用户包 "),
-        Line::from(" 6 装 APK "),
+        Line::from(" 6 装包 "),
         Line::from(" 7 清理 "),
         Line::from(" 8 记录 "),
     ])
@@ -202,12 +202,12 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &App) {
             ]));
             if i.recipe.is_none() {
                 lines.push(Line::from(Span::styled(
-                    "该机型没有脚本：流程可跳过，直接去 2 前台 / 3 包筛选 / 4 发现。",
+                    "该机型没有脚本：流程可跳过，直接去 2 前台 / 3 遥测 / 4 发现。",
                     Style::default().fg(WARN),
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    "有脚本：可按 F 一次跑完；前台、包筛选、发现仍可单独用。",
+                    "有脚本：可按 F 一次跑完；前台、遥测、发现仍可单独用。",
                     Style::default().fg(DIM),
                 )));
             }
@@ -220,7 +220,7 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &App) {
                     Style::default().fg(WARN),
                 )));
                 lines.push(Line::from(Span::styled(
-                    "没有手机也能看记录（7）和装 APK（6）。",
+                    "没有手机也能看记录（8）和装包（6）。",
                     Style::default().fg(DIM),
                 )));
             } else {
@@ -971,7 +971,7 @@ fn draw_journal(f: &mut Frame, area: Rect, app: &mut App) {
     let view = app.journal_view();
     if view.is_empty() {
         f.render_widget(
-            Paragraph::new("还没有记录。去「包筛选」里停用一个包，记录会写到这里。")
+            Paragraph::new("还没有记录。去「遥测」里停用一个包，记录会写到这里。")
                 .style(Style::default().fg(DIM)),
             inner,
         );
@@ -1260,7 +1260,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  o 或 Enter 完整操作菜单（软件信息即详情） · r 重读前台"),
                 Line::raw("  自动轮询最近 30 个前台包，可回看后再操作"),
                 Line::raw(""),
-                Line::styled("包筛选（只处理表单里的包）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Line::styled("遥测（只处理表单里的包）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  Space 勾选 · a 选中可见的启用包 · n 清空"),
                 Line::raw("  f 换筛选 · d 停用选中 · e 启用选中 · r 刷新"),
                 Line::raw("  t 重新检测「出厂停用」的包（状态列标灰，别当成我们关的）"),
@@ -1291,10 +1291,10 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 ),
                 Line::raw("  y                 切换：厂商预装的用户应用 ↔ 自己手动装的"),
                 Line::raw("  d 停用 · e 启用 · o 或 Enter 菜单（卸载/卸载锁定/详情）"),
-                Line::raw("  / 搜索包名 · r 重读 · 这里只是列出，不改「包筛选」的表单"),
+                Line::raw("  / 搜索包名 · r 重读 · 这里只是列出，不改「遥测」的表单"),
                 Line::raw(""),
                 Line::styled(
-                    "安装 APK（列表来自备份目录、批量目录 ~/Downloads/aac-tui-apks、~/Downloads、~/桌面）",
+                    "装包（安装 APK；列表来自备份目录、批量目录 ~/Downloads/aac-tui-apks、~/Downloads、~/桌面）",
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
                 Line::raw("  Enter             安装选中的 APK（adb install -r；.apks 走 install-multiple）"),
