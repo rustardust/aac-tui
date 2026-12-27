@@ -469,7 +469,7 @@ pub fn spawn_bulk(
                     } else {
                         adb::restore_pkg(&adb_bin, &serial, &pkg)
                     };
-                    thread::sleep(Duration::from_millis(180));
+                    thread::sleep(Duration::from_millis(20));
                     let after_state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
                     let after = after_state
                         .as_ref()
@@ -569,7 +569,7 @@ pub fn spawn_pkg_action(
                 let result = adb::enable_pkg(&adb_bin, &serial, &pkg);
                 match result {
                     Ok(out) => {
-                        thread::sleep(Duration::from_millis(180));
+                        thread::sleep(Duration::from_millis(20));
                         let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
                         let after = state
                             .as_ref()
@@ -629,7 +629,7 @@ pub fn spawn_pkg_action(
                 };
                 match uninstall {
                     Ok(out) => {
-                        thread::sleep(Duration::from_millis(180));
+                        thread::sleep(Duration::from_millis(20));
                         let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
                         let after = state
                             .as_ref()
@@ -653,7 +653,7 @@ pub fn spawn_pkg_action(
             }
             PkgAction::Restore => match adb::restore_pkg(&adb_bin, &serial, &pkg) {
                 Ok(out) => {
-                    thread::sleep(Duration::from_millis(180));
+                    thread::sleep(Duration::from_millis(20));
                     let state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
                     let after = state
                         .as_ref()
@@ -715,7 +715,7 @@ fn disable_with_fallback(
 ) -> (bool, &'static str, String, String) {
     let rejected = match adb::disable_pkg(adb_bin, serial, pkg) {
         Ok(out) => {
-            thread::sleep(Duration::from_millis(180));
+            thread::sleep(Duration::from_millis(20));
             let state = adb::pkg_state(adb_bin, serial, pkg).ok();
             let after = state
                 .as_ref()
@@ -731,7 +731,7 @@ fn disable_with_fallback(
     };
 
     let fallback = adb::uninstall_with_backup(adb_bin, serial, pkg);
-    thread::sleep(Duration::from_millis(180));
+    thread::sleep(Duration::from_millis(20));
     let state = adb::pkg_state(adb_bin, serial, pkg).ok();
     let after = state
         .as_ref()
