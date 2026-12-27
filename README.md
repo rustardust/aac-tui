@@ -55,9 +55,18 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 「流程」页每跑完一步也会写进 journal（`stage=流程`），所以回执里单列一节
 「一、流程步」/「二、操作步」，能看出这次到底跑了哪些步骤、成功还是失败；最后是免责声明。
 
-清理页（`7`）：显示存储占用，扫描卸载残留的 `Android/data|obb|media` 目录、`Download` 里的
-安装包（apk/apks/xapk/apkm）和缩略图缓存；`Space` 勾选、`a` 全选/清空、`d` 删除勾选（会先确认，删除后
-不可恢复，路径经白名单校验）、`c` 执行 `pm trim-caches` 清理应用缓存、`r` 重新扫描。
+清理页（`7`）：显示存储占用，扫描范围对齐雪豹速清常用项（不含屏幕截图）：
+
+- **冗余文件**：`Android/data` 下按规则命中的日志/临时/缓存（`log`/`logs`/`xlog`/`ulog`/`*cache`、`*_temp`、`glasses3DDir` 等目录，`*.log`/`*.xlog`/`*.ulog`/`*.temp`/`*.tmp` 等文件），默认勾选
+- **广告垃圾**：`Android/obj` 下的 `.um` 等广告 SDK 目录，默认勾选
+- **缩略图缓存**：`/sdcard/DCIM/.thumbnails`，默认勾选
+- **卸载残留**：`Android/data|obb|media` 下找不到安装包的目录，默认不勾选
+- **安装包**：全盘（含 `Android/data/*/files/Download`）的 apk/apks/xapk/apkm，标已安装/未安装，默认不勾选
+- **空文件/夹**：`Android/data` 下的空目录和空文件（排除 `.nomedia`、锁文件、隐藏文件），默认不勾选
+- **隐藏项**：`/sdcard` 顶层隐藏项，默认不勾选
+
+操作：`Space` 勾选、`a` 全选/清空、`d` 删除勾选（会先确认，删除后不可恢复，路径经白名单校验，不写入 journal）、
+`c` 执行 `pm trim-caches` 清理应用缓存、`r` 重新扫描、`Esc` 停止清理。
 
 无线调试（Android 11+）：手机开「开发者选项 → 无线调试」并连同一 Wi-Fi。设备列表按 `p`
 分两步配对（先填「使用配对码配对设备」里的 `IP:端口`，再填 6 位配对码），配对成功后按 `w`

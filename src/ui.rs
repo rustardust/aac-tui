@@ -717,7 +717,7 @@ fn draw_clean(f: &mut Frame, area: Rect, app: &mut App) {
         } else if !c.loaded {
             "按 r 扫描可清理项目。".to_string()
         } else {
-            "没有发现可清理的项目。\n\n扫描范围：\n  · 卸载残留：Android/data、obb、media 下找不到对应安装包的目录\n  · 下载目录：/sdcard/Download 里的 apk / apks / xapk / apkm\n  · 缩略图缓存：/sdcard/DCIM/.thumbnails\n\n按 c 清理应用缓存 · r 重新扫描".to_string()
+            "没有发现可清理的项目。\n\n扫描范围：\n  · 冗余文件：Android/data 下的日志/临时/缓存规则（默认勾选）\n  · 广告垃圾：Android/obj 下的 .um 等 SDK 目录（默认勾选）\n  · 缩略图缓存：/sdcard/DCIM/.thumbnails（默认勾选）\n  · 卸载残留：Android/data、obb、media 下找不到安装包的目录\n  · 安装包：整个存储的 apk/apks/xapk/apkm（标已安装/未安装）\n  · 空文件/夹：Android/data 下的空目录和空文件\n  · 隐藏项：/sdcard 顶层隐藏文件/目录\n\n按 c 清理应用缓存 · r 重新扫描".to_string()
         };
         f.render_widget(Paragraph::new(text).style(Style::default().fg(DIM)), rows[1]);
         return;
@@ -743,7 +743,7 @@ fn draw_clean(f: &mut Frame, area: Rect, app: &mut App) {
                 Cell::from(it.kind.label()).style(Style::default().fg(WARN)),
                 Cell::from(size).style(Style::default().fg(DIM)),
                 Cell::from(fit(&it.path, 60)),
-                Cell::from(fit(&it.note, 40)).style(Style::default().fg(DIM)),
+                Cell::from(fit(&it.note, 34)).style(Style::default().fg(DIM)),
             ])
         })
         .collect();
@@ -754,7 +754,7 @@ fn draw_clean(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(10),
         Constraint::Length(10),
         Constraint::Min(30),
-        Constraint::Length(28),
+        Constraint::Length(34),
     ];
     let table = Table::new(table_rows, widths)
         .header(header)
@@ -1303,9 +1303,9 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  卸载包之前程序会先把安装包备份到 apks/<序列号>/，装不回来就靠它"),
                 Line::raw(""),
                 Line::styled("清理（第 7 个标签）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Line::raw("  Space/Enter 勾选 · a 全选/清空 · d 删除勾选（不可恢复，会先确认）"),
-                Line::raw("  c 清理应用缓存（pm trim-caches，只清缓存） · r 重新扫描 · Esc 停止清理"),
-                Line::raw("  扫描：卸载残留的 Android/data|obb|media、下载目录安装包、缩略图缓存"),
+                Line::raw("  Space/Enter 勾选 · a 全选/清空 · d 删除勾选 · c 清应用缓存（确认后执行）"),
+                Line::raw("  r 重扫 · Esc 停止清理；默认只勾选冗余/广告/缩略图；删除不写 journal、不可恢复"),
+                Line::raw("  扫描：Android/data 日志/临时/缓存规则、广告目录、空文件夹、根隐藏项、安装包、缩略图"),
                 Line::raw(""),
                 Line::styled(
                     "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚（清理页删除文件不写入 journal，不可回滚）。",

@@ -1452,12 +1452,23 @@ impl App {
                 self.clean.loaded = true;
                 self.clean.items = items;
                 self.clean.sel = 0;
-                self.clean.checked.clear();
+                self.clean.checked = self
+                    .clean
+                    .items
+                    .iter()
+                    .filter(|i| i.kind.default_checked())
+                    .map(|i| i.path.clone())
+                    .collect();
                 if let (Some(u), Some(t)) = (used_kb, total_kb) {
                     self.clean.space = Some((u, t));
                 }
                 if !self.clean.deleting && !self.clean.trimming {
-                    self.status = format!("清理扫描完成：{} 项", self.clean.items.len());
+                    let defaults = self.clean.checked.len();
+                    self.status = format!(
+                        "清理扫描完成：{} 项（默认勾选 {} 项，其余需手动勾选）",
+                        self.clean.items.len(),
+                        defaults
+                    );
                     self.status_tick = self.tick;
                 }
             }

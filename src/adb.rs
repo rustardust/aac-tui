@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -1019,22 +1019,43 @@ pub fn device_info(adb: &str, serial: &str) -> (String, String) {
 /// 清理页的候选项类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanKind {
+    /// Android/data 下按规则命中的日志/临时/缓存（含应用缓存规则）。
+    Redundant,
+    /// Android/obj 下的广告 SDK 目录。
+    Ad,
     OrphanData,
     OrphanObb,
     OrphanMedia,
-    DownloadApk,
     Thumbnails,
+    /// 全盘安装包（含 Android/data/*/files/Download）。
+    Apk,
+    /// Android/data 下的空目录、空文件。
+    Empty,
+    /// /sdcard 顶层隐藏项。
+    HiddenRoot,
 }
 
 impl CleanKind {
     pub fn label(self) -> &'static str {
         match self {
+            CleanKind::Redundant => "冗余文件",
+            CleanKind::Ad => "广告垃圾",
             CleanKind::OrphanData => "残留数据",
             CleanKind::OrphanObb => "残留 OBB",
             CleanKind::OrphanMedia => "残留媒体",
-            CleanKind::DownloadApk => "下载 APK",
             CleanKind::Thumbnails => "缩略图缓存",
+            CleanKind::Apk => "安装包",
+            CleanKind::Empty => "空文件/夹",
+            CleanKind::HiddenRoot => "隐藏项",
         }
+    }
+
+    /// 默认勾选相对安全的项目（日志/缓存/广告/缩略图），个人文件类保持未勾选。
+    pub fn default_checked(self) -> bool {
+        matches!(
+            self,
+            CleanKind::Redundant | CleanKind::Ad | CleanKind::Thumbnails
+        )
     }
 }
 
@@ -1052,32 +1073,51 @@ fn shell_quote(s: &str) -> String {
 
 /// 只允许删除扫描器会产出的那几类路径，绝不把用户随手传进来的路径交给 rm。
 pub fn valid_clean_path(path: &str) -> bool {
-    if path.is_empty() || path.chars().any(|c| c.is_control()) {
+    if path.is_empty() || path.len() > 1024 || path.chars().any(|c| c.is_control()) {
         return false;
     }
-    if path == "/sdcard/DCIM/.thumbnails" {
+    let Some(rest) = path.strip_prefix("/sdcard/") else {
+        return false;
+    };
+    if rest
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == ".." || c.contains('\\'))
+    {
+        return false;
+    }
+    let low = path.to_ascii_lowercase();
+    if [".apk", ".apks", ".xapk", ".apkm"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+    {
         return true;
     }
-    const BASES: [&str; 4] = [
-        "/sdcard/Android/data/",
-        "/sdcard/Android/obb/",
-        "/sdcard/Android/media/",
-        "/sdcard/Download/",
-    ];
-    for base in BASES {
-        if let Some(rest) = path.strip_prefix(base) {
-            if rest.is_empty()
-                || rest == "."
-                || rest == ".."
-                || rest.contains('/')
-                || rest.contains('\\')
-            {
-                return false;
-            }
-            return true;
-        }
+    let comps: Vec<&str> = rest.split('/').collect();
+    match comps[0] {
+        "DCIM" => comps.len() == 2 && comps[1] == ".thumbnails",
+        "Download" => comps.len() == 2,
+        "Android" => match comps.get(1).copied() {
+            // 包目录本身（残留数据）或包内任意文件/目录。
+            Some("data") => comps.len() >= 3,
+            Some("obb") | Some("media") => comps.len() == 3,
+            Some("obj") => comps.len() == 3 && ad_dir_name(comps[2]).is_some(),
+            _ => false,
+        },
+        // /sdcard 顶层的单个隐藏项。
+        first => comps.len() == 1 && first.starts_with('.') && first.len() > 1,
     }
-    false
+}
+
+fn ad_dir_name(name: &str) -> Option<&'static str> {
+    match name {
+        ".um" | ".umeng" => Some("友盟广告缓存"),
+        ".mobads" | ".bytedance" => Some("广告 SDK 缓存"),
+        ".pangle" | ".csj" => Some("穿山甲广告缓存"),
+        ".gdt" => Some("广点通广告缓存"),
+        ".sigmob" => Some("Sigmob 广告缓存"),
+        ".ksad" | ".kuaishou" => Some("快手广告缓存"),
+        _ => None,
+    }
 }
 
 fn parse_df_kb(out: &str) -> Option<(u64, u64)> {
@@ -1107,21 +1147,6 @@ pub fn storage_space(adb: &str, serial: &str) -> Option<(u64, u64)> {
     None
 }
 
-fn du_kb(adb: &str, serial: &str, path: &str) -> Option<u64> {
-    let out = shell(adb, serial, &format!("du -sk {}", shell_quote(path))).ok()?;
-    let line = out.lines().rev().find(|l| !l.trim().is_empty())?;
-    line.split_whitespace().next()?.parse::<u64>().ok()
-}
-
-fn stat_kb(adb: &str, serial: &str, path: &str) -> Option<u64> {
-    if let Ok(out) = shell(adb, serial, &format!("stat -c %s {}", shell_quote(path))) {
-        if let Ok(bytes) = out.trim().parse::<u64>() {
-            return Some(bytes.div_ceil(1024));
-        }
-    }
-    du_kb(adb, serial, path)
-}
-
 fn pkg_set_shell(adb: &str, serial: &str, cmd: &str) -> HashSet<String> {
     let mut set = HashSet::new();
     if let Ok(text) = shell(adb, serial, cmd) {
@@ -1138,29 +1163,155 @@ fn pkg_set_shell(adb: &str, serial: &str, cmd: &str) -> HashSet<String> {
 
 fn clean_kind_rank(kind: CleanKind) -> u8 {
     match kind {
-        CleanKind::OrphanData => 0,
-        CleanKind::OrphanObb => 1,
-        CleanKind::OrphanMedia => 2,
-        CleanKind::DownloadApk => 3,
-        CleanKind::Thumbnails => 4,
+        CleanKind::Redundant => 0,
+        CleanKind::Ad => 1,
+        CleanKind::OrphanData => 2,
+        CleanKind::OrphanObb => 3,
+        CleanKind::OrphanMedia => 4,
+        CleanKind::Thumbnails => 5,
+        CleanKind::Apk => 6,
+        CleanKind::Empty => 7,
+        CleanKind::HiddenRoot => 8,
     }
 }
 
-/// 扫描可清理项目：
-/// - 没有对应已安装应用的 Android/data、obb、media 目录（-u 已把卸载但保留数据的应用算作已安装，避免误删）
-/// - Download 下的 apk/apks/xapk/apkm
+/// 包内相对路径：`/sdcard/Android/data/<pkg>/<inner>`。
+fn data_pkg_and_inner(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/sdcard/Android/data/")?;
+    let (pkg, inner) = rest.split_once('/')?;
+    if pkg.is_empty() || inner.is_empty() {
+        None
+    } else {
+        Some((pkg, inner))
+    }
+}
+
+fn dir_rule(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    match n.as_str() {
+        "log" | "logs" | "xlog" | "ulog" | "tbslog" | "tbs_live_log" | "klog" | "diagnostics"
+        | "crash" | "crashes" | "crashsdk" | "xcrash" => Some("日志文件"),
+        "temp" | "tmp" | ".tmp" => Some("临时文件"),
+        "glasses3ddir" => Some("缓存"),
+        _ if n == "cache" || n == ".cache" || n.ends_with("cache") => Some("缓存"),
+        _ if n.ends_with("_temp") || n.ends_with("-temp") => Some("临时文件"),
+        _ => None,
+    }
+}
+
+fn file_rule(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    if [".log", ".xlog", ".ulog", ".livelog", ".xcrash"]
+        .iter()
+        .any(|ext| n.ends_with(ext))
+    {
+        Some("日志文件")
+    } else if n.ends_with(".temp") || n.ends_with(".tmp") {
+        Some("临时文件")
+    } else {
+        None
+    }
+}
+
+fn short_label(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn app_display(labels: &crate::labels::Labels, pkg: &str) -> String {
+    if let Some((_, label)) = labels.get(pkg) {
+        if !label.is_empty() {
+            return short_label(label, 14);
+        }
+    }
+    short_label(pkg, 14)
+}
+
+fn clean_path_inside(path: &str, kept: &[String]) -> bool {
+    kept.iter().any(|p| {
+        path == p
+            || path
+                .strip_prefix(p.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+    })
+}
+
+fn push_clean(
+    items: &mut Vec<CleanCandidate>,
+    kept: &mut Vec<String>,
+    kind: CleanKind,
+    path: String,
+    note: String,
+) {
+    if !valid_clean_path(&path) || clean_path_inside(&path, kept) {
+        return;
+    }
+    kept.push(path.clone());
+    items.push(CleanCandidate {
+        kind,
+        path,
+        size_kb: if kind == CleanKind::Empty {
+            Some(0)
+        } else {
+            None
+        },
+        note,
+    });
+}
+
+/// 批量 `du -sk`（每 80 个路径一次 adb 调用），返回 路径→KB。
+fn du_many(adb: &str, serial: &str, paths: &[String]) -> HashMap<String, u64> {
+    let mut sizes = HashMap::new();
+    for chunk in paths.chunks(80) {
+        let quoted: Vec<String> = chunk.iter().map(|p| shell_quote(p)).collect();
+        let cmd = format!("du -sk {} 2>/dev/null || true", quoted.join(" "));
+        let Ok(out) = shell(adb, serial, &cmd) else {
+            continue;
+        };
+        for raw in out.lines() {
+            let line = raw.trim_end_matches('\r');
+            let Some(pos) = line.find(|c: char| c == '\t' || c == ' ') else {
+                continue;
+            };
+            let (num, rest) = line.split_at(pos);
+            let Ok(kb) = num.trim().parse::<u64>() else {
+                continue;
+            };
+            let path = rest.trim_start_matches(['\t', ' ']);
+            if !path.is_empty() {
+                sizes.insert(path.to_string(), kb);
+            }
+        }
+    }
+    sizes
+}
+
+/// 扫描可清理项目（对齐雪豹速清的常用清理范围，但不碰个人数据）：
+/// - 已卸载应用残留的 Android/data、obb、media 目录
+/// - Android/data 下按规则命中的日志/临时/缓存（冗余文件）
+/// - 广告 SDK 目录（Android/obj 下的 .um 等）
+/// - 空目录、空文件（排除 .nomedia / 锁文件 / 隐藏文件）
+/// - 存储根目录顶层隐藏项
+/// - 全盘安装包（含 Android/data 下 files/Download）
 /// - 相册缩略图缓存
 pub fn scan_clean(adb: &str, serial: &str) -> Vec<CleanCandidate> {
     let mut installed = pkg_set_shell(adb, serial, "pm list packages -u");
     installed.extend(pkg_set_shell(adb, serial, "pm list packages --user 0"));
+    let labels = crate::labels::load_cache(serial);
 
-    let mut items = Vec::new();
+    let mut items: Vec<CleanCandidate> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+
+    // 1. 已卸载应用残留目录
     for (base, kind) in [
         ("/sdcard/Android/data", CleanKind::OrphanData),
         ("/sdcard/Android/obb", CleanKind::OrphanObb),
         ("/sdcard/Android/media", CleanKind::OrphanMedia),
     ] {
-        let cmd = format!("ls -1 -d {}/*/", shell_quote(base));
+        let cmd = format!("ls -1 -d {}/*/ 2>/dev/null || true", shell_quote(base));
         let Ok(out) = shell(adb, serial, &cmd) else {
             continue;
         };
@@ -1173,53 +1324,239 @@ pub fn scan_clean(adb: &str, serial: &str) -> Vec<CleanCandidate> {
                 continue;
             }
             let path = format!("{base}/{name}");
-            if !valid_clean_path(&path) {
-                continue;
-            }
-            items.push(CleanCandidate {
+            push_clean(
+                &mut items,
+                &mut kept,
                 kind,
-                path: path.clone(),
-                size_kb: du_kb(adb, serial, &path),
-                note: "应用已卸载，目录仍在；删除不影响已安装应用".to_string(),
-            });
+                path,
+                "应用已卸载，目录仍在；删除不影响已安装应用".to_string(),
+            );
         }
     }
 
-    if let Ok(out) = shell(adb, serial, "ls -1 /sdcard/Download") {
+    // 2. Android/data 全量目录/文件（一次 find 后在 Rust 里按规则匹配）
+    let data_dirs: Vec<String> = shell(
+        adb,
+        serial,
+        "find /sdcard/Android/data -type d 2>/dev/null || true",
+    )
+    .map(|out| {
+        out.lines()
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+    .unwrap_or_default();
+    let data_files: Vec<String> = shell(
+        adb,
+        serial,
+        "find /sdcard/Android/data -type f 2>/dev/null || true",
+    )
+    .map(|out| {
+        out.lines()
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+    .unwrap_or_default();
+
+    // 父目录先加入，之后再加入的子路径会被 kept 覆盖去重。
+    let mut redundant_dirs: Vec<(String, &'static str)> = Vec::new();
+    for d in &data_dirs {
+        if data_pkg_and_inner(d).is_none() {
+            continue;
+        }
+        let name = d.rsplit('/').next().unwrap_or("");
+        if let Some(rule) = dir_rule(name) {
+            redundant_dirs.push((d.clone(), rule));
+        }
+    }
+    redundant_dirs.sort_by_key(|(p, _)| p.len());
+    for (path, rule) in redundant_dirs {
+        let pkg = data_pkg_and_inner(&path).map(|(p, _)| p).unwrap_or("");
+        let note = format!("{}「{}」", app_display(&labels, pkg), rule);
+        push_clean(
+            &mut items,
+            &mut kept,
+            CleanKind::Redundant,
+            path,
+            note,
+        );
+    }
+
+    for f in &data_files {
+        if data_pkg_and_inner(f).is_none() {
+            continue;
+        }
+        let name = f.rsplit('/').next().unwrap_or("");
+        if let Some(rule) = file_rule(name) {
+            let pkg = data_pkg_and_inner(f).map(|(p, _)| p).unwrap_or("");
+            let note = format!("{}「{}」", app_display(&labels, pkg), rule);
+            push_clean(
+                &mut items,
+                &mut kept,
+                CleanKind::Redundant,
+                f.clone(),
+                note,
+            );
+        }
+    }
+
+    // 3. 广告 SDK 目录
+    if let Ok(out) = shell(
+        adb,
+        serial,
+        "find /sdcard/Android/obj -mindepth 1 -maxdepth 1 -type d 2>/dev/null || true",
+    ) {
         for line in out.lines() {
-            let name = line.trim();
-            if name.is_empty() || name.contains('/') {
-                continue;
+            let path = line.trim_end_matches('\r').trim_end_matches('/').to_string();
+            let name = path.rsplit('/').next().unwrap_or("");
+            if let Some(what) = ad_dir_name(name) {
+                push_clean(
+                    &mut items,
+                    &mut kept,
+                    CleanKind::Ad,
+                    path,
+                    format!("广告 SDK 缓存（{what}），不含其他应用数据"),
+                );
             }
-            let low = name.to_ascii_lowercase();
-            if !(low.ends_with(".apk")
-                || low.ends_with(".apks")
-                || low.ends_with(".xapk")
-                || low.ends_with(".apkm"))
-            {
-                continue;
-            }
-            let path = format!("/sdcard/Download/{name}");
-            if !valid_clean_path(&path) {
-                continue;
-            }
-            items.push(CleanCandidate {
-                kind: CleanKind::DownloadApk,
-                path: path.clone(),
-                size_kb: stat_kb(adb, serial, &path),
-                note: "下载目录里的安装包，确认不用后再删".to_string(),
-            });
         }
     }
 
+    // 4. 空目录 / 空文件（空目录由全量目录-文件列表推导，不用再跑一次 find）
+    let mut nonempty: HashSet<String> = HashSet::new();
+    for p in data_dirs.iter().chain(data_files.iter()) {
+        if let Some(idx) = p.rfind('/') {
+            nonempty.insert(p[..idx].to_string());
+        }
+    }
+    let mut empty_dirs: Vec<&String> = data_dirs
+        .iter()
+        .filter(|d| data_pkg_and_inner(d).is_some() && !nonempty.contains(d.as_str()))
+        .collect();
+    empty_dirs.sort();
+    for d in empty_dirs {
+        let pkg = data_pkg_and_inner(d).map(|(p, _)| p).unwrap_or("");
+        let note = format!("{}「空目录」", app_display(&labels, pkg));
+        push_clean(
+            &mut items,
+            &mut kept,
+            CleanKind::Empty,
+            d.to_string(),
+            note,
+        );
+    }
+    if let Ok(out) = shell(
+        adb,
+        serial,
+        "find /sdcard/Android/data -type f -empty 2>/dev/null || true",
+    ) {
+        for line in out.lines() {
+            let path = line.trim_end_matches('\r').to_string();
+            if data_pkg_and_inner(&path).is_none() {
+                continue;
+            }
+            let name = path.rsplit('/').next().unwrap_or("");
+            let low = name.to_ascii_lowercase();
+            if name.starts_with('.') || low == ".nomedia" || low.contains("lock") {
+                continue;
+            }
+            let pkg = data_pkg_and_inner(&path).map(|(p, _)| p).unwrap_or("");
+            let note = format!("{}「空文件」", app_display(&labels, pkg));
+            push_clean(&mut items, &mut kept, CleanKind::Empty, path, note);
+        }
+    }
+
+    // 5. /sdcard 顶层隐藏项
+    if let Ok(out) = shell(
+        adb,
+        serial,
+        "find -H /sdcard -mindepth 1 -maxdepth 1 -name '.*' 2>/dev/null || true",
+    ) {
+        for line in out.lines() {
+            let path = line.trim_end_matches('\r').trim_end_matches('/').to_string();
+            let name = path.rsplit('/').next().unwrap_or("");
+            if matches!(name, ".android_secure" | ".nomedia") {
+                continue;
+            }
+            push_clean(
+                &mut items,
+                &mut kept,
+                CleanKind::HiddenRoot,
+                path,
+                "根目录隐藏项，确认后再删".to_string(),
+            );
+        }
+    }
+
+    // 6. 缩略图缓存（存在才列）
     let thumb = "/sdcard/DCIM/.thumbnails";
-    if let Some(size_kb) = du_kb(adb, serial, thumb) {
-        items.push(CleanCandidate {
-            kind: CleanKind::Thumbnails,
-            path: thumb.to_string(),
-            size_kb: Some(size_kb),
-            note: "相册缩略图缓存，系统会自动重建".to_string(),
-        });
+    let thumb_exists = shell(
+        adb,
+        serial,
+        "test -e /sdcard/DCIM/.thumbnails 2>/dev/null && echo yes || true",
+    )
+    .map(|o| o.trim().contains("yes"))
+    .unwrap_or(false);
+    if thumb_exists {
+        push_clean(
+            &mut items,
+            &mut kept,
+            CleanKind::Thumbnails,
+            thumb.to_string(),
+            "相册缩略图缓存，系统会自动重建".to_string(),
+        );
+    }
+
+    // 7. 全盘安装包（含 Android/data/*/files/Download）
+    if let Ok(out) = shell(
+        adb,
+        serial,
+        "find -H /sdcard -type f \\( -iname '*.apk' -o -iname '*.apks' -o -iname '*.xapk' -o -iname '*.apkm' \\) 2>/dev/null || true",
+    ) {
+        let mut apks: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for line in out.lines() {
+            let path = line.trim_end_matches('\r').to_string();
+            if valid_clean_path(&path) && seen.insert(path.clone()) {
+                apks.push(path);
+            }
+        }
+        apks.sort();
+        for path in apks.into_iter().take(60) {
+            if clean_path_inside(&path, &kept) {
+                continue;
+            }
+            let note = match crate::labels::read_package_name(adb, serial, &path) {
+                Ok(Some(pkg)) => {
+                    let label = labels
+                        .get(&pkg)
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_else(|| pkg.clone());
+                    let state = if installed.contains(&pkg) {
+                        "已安装"
+                    } else {
+                        "未安装"
+                    };
+                    format!("{state} · {}", short_label(&label, 20))
+                }
+                _ => "安装包，确认不用后再删".to_string(),
+            };
+            push_clean(&mut items, &mut kept, CleanKind::Apk, path, note);
+        }
+    }
+
+    // 8. 统一批量算大小（空文件/空目录固定 0）
+    let pending: Vec<String> = items
+        .iter()
+        .filter(|i| i.size_kb.is_none())
+        .map(|i| i.path.clone())
+        .collect();
+    let sizes = du_many(adb, serial, &pending);
+    for item in &mut items {
+        if item.size_kb.is_none() {
+            item.size_kb = Some(sizes.get(&item.path).copied().unwrap_or(0));
+        }
     }
 
     items.sort_by(|a, b| {
@@ -1250,11 +1587,79 @@ pub fn trim_caches(adb: &str, serial: &str) -> Result<String, String> {
     Ok(out.trim().to_string())
 }
 
-pub fn remove_clean_path(adb: &str, serial: &str, path: &str) -> Result<String, String> {
-    if !valid_clean_path(path) {
-        return Err(format!("拒绝删除不在清理范围内的路径：{path}"));
+/// 批量删除清理项：每 20 个路径拼成一段 shell 脚本，逐项回传结果。
+pub fn remove_clean_paths(
+    adb: &str,
+    serial: &str,
+    paths: &[String],
+) -> Vec<(String, Result<String, String>)> {
+    let mut statuses: Vec<Option<Result<String, String>>> = Vec::with_capacity(paths.len());
+    let mut valid_positions: Vec<usize> = Vec::new();
+    let mut valid_paths: Vec<&String> = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        if valid_clean_path(p) {
+            statuses.push(None);
+            valid_positions.push(i);
+            valid_paths.push(p);
+        } else {
+            statuses.push(Some(Err(format!(
+                "拒绝删除不在清理范围内的路径：{p}"
+            ))));
+        }
     }
-    shell(adb, serial, &format!("rm -rf {}", shell_quote(path)))
+    let mut idx = 0;
+    while idx < valid_paths.len() {
+        let end = (idx + 20).min(valid_paths.len());
+        let chunk = &valid_paths[idx..end];
+        let mut script = String::new();
+        for (i, p) in chunk.iter().enumerate() {
+            script.push_str(&format!(
+                "rm -rf {} 2>/dev/null && echo '{i}|OK' || echo '{i}|FAIL'\n",
+                shell_quote(p)
+            ));
+        }
+        match shell(adb, serial, script.trim_end()) {
+            Ok(text) => {
+                for i in 0..chunk.len() {
+                    statuses[valid_positions[idx + i]] =
+                        Some(Err("删除命令没有返回结果".to_string()));
+                }
+                for line in text.lines() {
+                    let line = line.trim();
+                    let Some((num, mark)) = line.split_once('|') else {
+                        continue;
+                    };
+                    let Ok(i) = num.parse::<usize>() else {
+                        continue;
+                    };
+                    if i < chunk.len() && idx + i < valid_positions.len() {
+                        let pos = idx + i;
+                        statuses[valid_positions[pos]] = Some(if mark.trim() == "OK" {
+                            Ok(String::new())
+                        } else {
+                            Err(format!("删除失败：{}", chunk[i]))
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                for i in 0..chunk.len() {
+                    statuses[valid_positions[idx + i]] = Some(Err(e.clone()));
+                }
+            }
+        }
+        idx = end;
+    }
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let res = statuses[i]
+                .take()
+                .unwrap_or_else(|| Err("删除命令没有返回结果".to_string()));
+            (p.clone(), res)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1399,15 +1804,40 @@ esac
     #[test]
     fn clean_path_whitelist_rejects_escapes() {
         assert!(valid_clean_path("/sdcard/Android/data/com.gone.app"));
+        assert!(valid_clean_path("/sdcard/Android/data/com.gone.app/files/log"));
         assert!(valid_clean_path("/sdcard/Download/a.apk"));
         assert!(valid_clean_path("/sdcard/DCIM/.thumbnails"));
+        assert!(valid_clean_path("/sdcard/Android/obb/com.gone"));
+        assert!(valid_clean_path("/sdcard/Android/obj/.um"));
+        assert!(valid_clean_path("/sdcard/.xfiles-trash"));
         assert!(!valid_clean_path("/sdcard/Android/data/../shared"));
-        assert!(!valid_clean_path("/sdcard/Android/data/a/b"));
+        assert!(!valid_clean_path("/sdcard/Download/a/b"));
         assert!(!valid_clean_path("/sdcard/Android/data/"));
         assert!(!valid_clean_path("/sdcard/DCIM/"));
         assert!(!valid_clean_path("/sdcard/Android/data/a\nb"));
+        assert!(!valid_clean_path("/sdcard/Android/obj/not-ad"));
+        assert!(!valid_clean_path("/sdcard/.hidden/sub"));
         assert!(!valid_clean_path("/data/system"));
         assert!(!valid_clean_path(""));
+    }
+
+    #[test]
+    fn clean_rules_and_defaults() {
+        assert_eq!(dir_rule("LOG"), Some("日志文件"));
+        assert_eq!(dir_rule("dir_pic_camera_temp"), Some("临时文件"));
+        assert_eq!(dir_rule("glasses3DDir"), Some("缓存"));
+        assert_eq!(dir_rule("cache"), Some("缓存"));
+        assert_eq!(dir_rule("normal"), None);
+        assert_eq!(file_rule("a.XLOG"), Some("日志文件"));
+        assert_eq!(file_rule("a.tmp"), Some("临时文件"));
+        assert_eq!(file_rule("a.txt"), None);
+        assert!(CleanKind::Redundant.default_checked());
+        assert!(CleanKind::Ad.default_checked());
+        assert!(CleanKind::Thumbnails.default_checked());
+        assert!(!CleanKind::Apk.default_checked());
+        assert!(!CleanKind::Empty.default_checked());
+        assert!(!CleanKind::HiddenRoot.default_checked());
+        assert!(!CleanKind::OrphanData.default_checked());
     }
 
     #[test]
@@ -1417,13 +1847,22 @@ esac
         assert_eq!(parse_df_kb("garbage\n"), None);
     }
 
-    #[test]
-    fn scan_clean_lists_only_orphans() {
+    fn fake_adb_script(script: &str, tag: &str) -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("aac-fake-adb-clean-{nanos}"));
+        let path = std::env::temp_dir().join(format!("aac-fake-adb-{tag}-{nanos}"));
+        std::fs::write(&path, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&path).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&path, perm).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn scan_clean_lists_rules_orphans_and_others() {
         let script = r#"#!/bin/sh
 case "$*" in
   *"pm list packages -u"*)
@@ -1436,38 +1875,107 @@ case "$*" in
     exit 1 ;;
   *"ls -1 -d '/sdcard/Android/media'/*/"*)
     echo "/sdcard/Android/media/com.old/" ;;
-  *"du -sk '/sdcard/Android/data/com.gone'"*)
-    printf '2048\t/sdcard/Android/data/com.gone\n' ;;
-  *"du -sk '/sdcard/Android/media/com.old'"*)
-    printf '512\t/sdcard/Android/media/com.old\n' ;;
-  *"du -sk '/sdcard/DCIM/.thumbnails'"*)
-    exit 1 ;;
-  *"ls -1 /sdcard/Download"*)
-    echo "old.apk" ; echo "photo.jpg" ;;
-  *"stat -c %s '/sdcard/Download/old.apk'"*)
-    echo 3145728 ;;
+  *"find /sdcard/Android/data -type d"*)
+    echo "/sdcard/Android/data"
+    echo "/sdcard/Android/data/com.keep"
+    echo "/sdcard/Android/data/com.keep/cache"
+    echo "/sdcard/Android/data/com.keep/cache/sub"
+    echo "/sdcard/Android/data/com.keep/files"
+    echo "/sdcard/Android/data/com.keep/files/empty"
+    echo "/sdcard/Android/data/com.keep/files/log"
+    echo "/sdcard/Android/data/com.keep/files/xlog"
+    echo "/sdcard/Android/data/com.gone"
+    echo "/sdcard/Android/data/com.gone/cache" ;;
+  *"find /sdcard/Android/data -type f -empty"*)
+    echo "/sdcard/Android/data/com.keep/files/zero.dat"
+    echo "/sdcard/Android/data/com.keep/files/.nomedia"
+    echo "/sdcard/Android/data/com.keep/files/LOCK" ;;
+  *"find /sdcard/Android/data -type f"*)
+    echo "/sdcard/Android/data/com.keep/files/app.log"
+    echo "/sdcard/Android/data/com.keep/files/keep.dat"
+    echo "/sdcard/Android/data/com.keep/files/zero.dat"
+    echo "/sdcard/Android/data/com.keep/cache/a.bin"
+    echo "/sdcard/Android/data/com.gone/cache/x.log" ;;
+  *"find /sdcard/Android/obj"*)
+    echo "/sdcard/Android/obj/.um" ; echo "/sdcard/Android/obj/other" ;;
+  *"find -H /sdcard -mindepth 1 -maxdepth 1"*)
+    echo "/sdcard/.xfiles-trash" ; echo "/sdcard/.android_secure" ;;
+  *"test -e /sdcard/DCIM/.thumbnails"*)
+    echo yes ;;
+  *"find -H /sdcard -type f"*)
+    echo "/sdcard/Download/old.apk" ;;
+  *"du -sk"*)
+    printf '2048\t/sdcard/Android/data/com.gone\n'
+    printf '256\t/sdcard/Android/media/com.old\n'
+    printf '4\t/sdcard/Android/data/com.keep/cache\n'
+    printf '1024\t/sdcard/Android/data/com.keep/files/log\n'
+    printf '512\t/sdcard/Android/data/com.keep/files/xlog\n'
+    printf '3\t/sdcard/Android/data/com.keep/files/app.log\n'
+    printf '100\t/sdcard/Android/obj/.um\n'
+    printf '8\t/sdcard/DCIM/.thumbnails\n'
+    printf '4096\t/sdcard/Download/old.apk\n'
+    printf '2\t/sdcard/.xfiles-trash\n' ;;
   *) exit 1 ;;
 esac
 "#;
-        std::fs::write(&path, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&path).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&path, perm).unwrap();
-        let adb = path.to_string_lossy().to_string();
+        let adb = fake_adb_script(script, "clean");
 
         let items = scan_clean(&adb, "S1");
         let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(
             paths,
             vec![
+                "/sdcard/Android/data/com.keep/files/log",
+                "/sdcard/Android/data/com.keep/files/xlog",
+                "/sdcard/Android/data/com.keep/cache",
+                "/sdcard/Android/data/com.keep/files/app.log",
+                "/sdcard/Android/obj/.um",
                 "/sdcard/Android/data/com.gone",
                 "/sdcard/Android/media/com.old",
+                "/sdcard/DCIM/.thumbnails",
                 "/sdcard/Download/old.apk",
+                "/sdcard/Android/data/com.keep/files/empty",
+                "/sdcard/Android/data/com.keep/files/zero.dat",
+                "/sdcard/.xfiles-trash",
             ]
         );
-        assert_eq!(items[0].size_kb, Some(2048));
-        assert_eq!(items[2].size_kb, Some(3072));
+        assert_eq!(items[0].kind, CleanKind::Redundant);
+        assert_eq!(items[0].size_kb, Some(1024));
+        assert_eq!(items[0].note, "com.keep「日志文件」");
+        assert_eq!(items[1].note, "com.keep「日志文件」");
+        assert_eq!(items[2].size_kb, Some(4));
+        assert_eq!(items[4].kind, CleanKind::Ad);
+        assert_eq!(items[5].kind, CleanKind::OrphanData);
+        assert_eq!(items[5].size_kb, Some(2048));
+        assert_eq!(items[6].kind, CleanKind::OrphanMedia);
+        assert_eq!(items[9].kind, CleanKind::Empty);
+        assert_eq!(items[9].size_kb, Some(0));
+        assert_eq!(items[10].note, "com.keep「空文件」");
+        assert_eq!(items[11].kind, CleanKind::HiddenRoot);
+        assert_eq!(items[11].size_kb, Some(2));
+        let _ = std::fs::remove_file(&adb);
+    }
+
+    #[test]
+    fn remove_clean_paths_batches_and_validates() {
+        let script = r#"#!/bin/sh
+case "$*" in
+  *"rm -rf"*)
+    echo "0|OK" ; echo "1|FAIL" ;;
+  *) exit 1 ;;
+esac
+"#;
+        let adb = fake_adb_script(script, "rm");
+        let paths = vec![
+            "/sdcard/Download/a.apk".to_string(),
+            "/sdcard/Download/b.apk".to_string(),
+            "/data/system".to_string(),
+        ];
+        let out = remove_clean_paths(&adb, "S1", &paths);
+        assert_eq!(out.len(), 3);
+        assert!(out[0].1.is_ok());
+        assert!(out[1].1.as_ref().unwrap_err().contains("删除失败"));
+        assert!(out[2].1.as_ref().unwrap_err().contains("拒绝删除"));
         let _ = std::fs::remove_file(&adb);
     }
 }

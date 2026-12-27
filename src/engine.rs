@@ -959,7 +959,7 @@ pub fn spawn_clean_trim(adb_bin: String, serial: String, tx: Sender<Msg>) {
     });
 }
 
-/// 清理页：逐个删除勾选路径（每条都经 adb::valid_clean_path 校验）。
+/// 清理页：分块批量删除勾选路径（每条都经 adb::valid_clean_path 校验）。
 pub fn spawn_clean_delete(
     adb_bin: String,
     serial: String,
@@ -971,29 +971,31 @@ pub fn spawn_clean_delete(
         let mut ok = 0usize;
         let mut failed = 0usize;
         let mut cancelled = false;
-        for path in paths {
+        for chunk in paths.chunks(20) {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
-            match adb::remove_clean_path(&adb_bin, &serial, &path) {
-                Ok(_) => {
-                    ok += 1;
-                    let _ = tx.send(Msg::CleanDeleted {
-                        serial: serial.clone(),
-                        path,
-                        ok: true,
-                        msg: String::new(),
-                    });
-                }
-                Err(e) => {
-                    failed += 1;
-                    let _ = tx.send(Msg::CleanDeleted {
-                        serial: serial.clone(),
-                        path,
-                        ok: false,
-                        msg: e,
-                    });
+            for (path, result) in adb::remove_clean_paths(&adb_bin, &serial, chunk) {
+                match result {
+                    Ok(_) => {
+                        ok += 1;
+                        let _ = tx.send(Msg::CleanDeleted {
+                            serial: serial.clone(),
+                            path,
+                            ok: true,
+                            msg: String::new(),
+                        });
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        let _ = tx.send(Msg::CleanDeleted {
+                            serial: serial.clone(),
+                            path,
+                            ok: false,
+                            msg: e,
+                        });
+                    }
                 }
             }
         }
