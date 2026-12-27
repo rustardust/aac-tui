@@ -62,7 +62,7 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 - **缩略图缓存**：`/sdcard/DCIM/.thumbnails`，默认勾选
 - **卸载残留**：`Android/data|obb|media` 下找不到安装包的目录，默认不勾选
 - **安装包**：全盘（含 `Android/data/*/files/Download`）的 apk/apks/xapk/apkm，标已安装/未安装，默认不勾选
-- **空文件/夹**：`Android/data` 下的空目录和空文件（排除 `.nomedia`、锁文件、隐藏文件），默认不勾选
+- **空文件**：`Android/data` 下的空文件（不扫空目录，排除 `.nomedia`、锁文件、隐藏文件），默认不勾选
 - **隐藏项**：`/sdcard` 顶层隐藏项，默认不勾选
 
 操作：`Space` 勾选、`a` 全选/清空、`d` 删除勾选（会先确认，删除后不可恢复，路径经白名单校验，不写入 journal）、

@@ -1029,7 +1029,7 @@ pub enum CleanKind {
     Thumbnails,
     /// 全盘安装包（含 Android/data/*/files/Download）。
     Apk,
-    /// Android/data 下的空目录、空文件。
+    /// Android/data 下的空文件。
     Empty,
     /// /sdcard 顶层隐藏项。
     HiddenRoot,
@@ -1045,7 +1045,7 @@ impl CleanKind {
             CleanKind::OrphanMedia => "残留媒体",
             CleanKind::Thumbnails => "缩略图缓存",
             CleanKind::Apk => "安装包",
-            CleanKind::Empty => "空文件/夹",
+            CleanKind::Empty => "空文件",
             CleanKind::HiddenRoot => "隐藏项",
         }
     }
@@ -1293,7 +1293,7 @@ fn du_many(adb: &str, serial: &str, paths: &[String]) -> HashMap<String, u64> {
 /// - 已卸载应用残留的 Android/data、obb、media 目录
 /// - Android/data 下按规则命中的日志/临时/缓存（冗余文件）
 /// - 广告 SDK 目录（Android/obj 下的 .um 等）
-/// - 空目录、空文件（排除 .nomedia / 锁文件 / 隐藏文件）
+/// - 空文件（不处理空目录；排除 .nomedia / 锁文件 / 隐藏文件）
 /// - 存储根目录顶层隐藏项
 /// - 全盘安装包（含 Android/data 下 files/Download）
 /// - 相册缩略图缓存
@@ -1423,29 +1423,7 @@ pub fn scan_clean(adb: &str, serial: &str) -> Vec<CleanCandidate> {
         }
     }
 
-    // 4. 空目录 / 空文件（空目录由全量目录-文件列表推导，不用再跑一次 find）
-    let mut nonempty: HashSet<String> = HashSet::new();
-    for p in data_dirs.iter().chain(data_files.iter()) {
-        if let Some(idx) = p.rfind('/') {
-            nonempty.insert(p[..idx].to_string());
-        }
-    }
-    let mut empty_dirs: Vec<&String> = data_dirs
-        .iter()
-        .filter(|d| data_pkg_and_inner(d).is_some() && !nonempty.contains(d.as_str()))
-        .collect();
-    empty_dirs.sort();
-    for d in empty_dirs {
-        let pkg = data_pkg_and_inner(d).map(|(p, _)| p).unwrap_or("");
-        let note = format!("{}「空目录」", app_display(&labels, pkg));
-        push_clean(
-            &mut items,
-            &mut kept,
-            CleanKind::Empty,
-            d.to_string(),
-            note,
-        );
-    }
+    // 4. 空文件（不处理空目录）
     if let Ok(out) = shell(
         adb,
         serial,
@@ -1546,7 +1524,7 @@ pub fn scan_clean(adb: &str, serial: &str) -> Vec<CleanCandidate> {
         }
     }
 
-    // 8. 统一批量算大小（空文件/空目录固定 0）
+    // 8. 统一批量算大小（空文件固定 0）
     let pending: Vec<String> = items
         .iter()
         .filter(|i| i.size_kb.is_none())
@@ -1934,7 +1912,6 @@ esac
                 "/sdcard/Android/media/com.old",
                 "/sdcard/DCIM/.thumbnails",
                 "/sdcard/Download/old.apk",
-                "/sdcard/Android/data/com.keep/files/empty",
                 "/sdcard/Android/data/com.keep/files/zero.dat",
                 "/sdcard/.xfiles-trash",
             ]
@@ -1950,9 +1927,9 @@ esac
         assert_eq!(items[6].kind, CleanKind::OrphanMedia);
         assert_eq!(items[9].kind, CleanKind::Empty);
         assert_eq!(items[9].size_kb, Some(0));
-        assert_eq!(items[10].note, "com.keep「空文件」");
-        assert_eq!(items[11].kind, CleanKind::HiddenRoot);
-        assert_eq!(items[11].size_kb, Some(2));
+        assert_eq!(items[9].note, "com.keep「空文件」");
+        assert_eq!(items[10].kind, CleanKind::HiddenRoot);
+        assert_eq!(items[10].size_kb, Some(2));
         let _ = std::fs::remove_file(&adb);
     }
 

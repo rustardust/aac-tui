@@ -717,7 +717,7 @@ fn draw_clean(f: &mut Frame, area: Rect, app: &mut App) {
         } else if !c.loaded {
             "按 r 扫描可清理项目。".to_string()
         } else {
-            "没有发现可清理的项目。\n\n扫描范围：\n  · 冗余文件：Android/data 下的日志/临时/缓存规则（默认勾选）\n  · 广告垃圾：Android/obj 下的 .um 等 SDK 目录（默认勾选）\n  · 缩略图缓存：/sdcard/DCIM/.thumbnails（默认勾选）\n  · 卸载残留：Android/data、obb、media 下找不到安装包的目录\n  · 安装包：整个存储的 apk/apks/xapk/apkm（标已安装/未安装）\n  · 空文件/夹：Android/data 下的空目录和空文件\n  · 隐藏项：/sdcard 顶层隐藏文件/目录\n\n按 c 清理应用缓存 · r 重新扫描".to_string()
+            "没有发现可清理的项目。\n\n扫描范围：\n  · 冗余文件：Android/data 下的日志/临时/缓存规则（默认勾选）\n  · 广告垃圾：Android/obj 下的 .um 等 SDK 目录（默认勾选）\n  · 缩略图缓存：/sdcard/DCIM/.thumbnails（默认勾选）\n  · 卸载残留：Android/data、obb、media 下找不到安装包的目录\n  · 安装包：整个存储的 apk/apks/xapk/apkm（标已安装/未安装）\n  · 空文件：Android/data 下的空文件（排除 .nomedia、锁文件、隐藏文件）\n  · 隐藏项：/sdcard 顶层隐藏文件/目录\n\n按 c 清理应用缓存 · r 重新扫描".to_string()
         };
         f.render_widget(Paragraph::new(text).style(Style::default().fg(DIM)), rows[1]);
         return;
@@ -1305,7 +1305,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::styled("清理（第 7 个标签）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Line::raw("  Space/Enter 勾选 · a 全选/清空 · d 删除勾选 · c 清应用缓存（确认后执行）"),
                 Line::raw("  r 重扫 · Esc 停止清理；默认只勾选冗余/广告/缩略图；删除不写 journal、不可恢复"),
-                Line::raw("  扫描：Android/data 日志/临时/缓存规则、广告目录、空文件夹、根隐藏项、安装包、缩略图"),
+                Line::raw("  扫描：Android/data 日志/临时/缓存规则、广告目录、空文件、根隐藏项、安装包、缩略图"),
                 Line::raw(""),
                 Line::styled(
                     "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚（清理页删除文件不写入 journal，不可回滚）。",
