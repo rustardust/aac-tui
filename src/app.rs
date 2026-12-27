@@ -32,6 +32,8 @@ pub enum Tab {
     UserPkgs,
     /// 安装 APK：列本地备份和下载目录里的安装包。
     Apk,
+    /// 清理：空间、清缓存、卸载残留和下载安装包。
+    Clean,
     Journal,
 }
 
@@ -43,7 +45,8 @@ impl Tab {
             Tab::Packages => Tab::Discover,
             Tab::Discover => Tab::UserPkgs,
             Tab::UserPkgs => Tab::Apk,
-            Tab::Apk => Tab::Journal,
+            Tab::Apk => Tab::Clean,
+            Tab::Clean => Tab::Journal,
             Tab::Journal => Tab::Flow,
         }
     }
@@ -56,7 +59,8 @@ impl Tab {
             Tab::Discover => Tab::Packages,
             Tab::UserPkgs => Tab::Discover,
             Tab::Apk => Tab::UserPkgs,
-            Tab::Journal => Tab::Apk,
+            Tab::Clean => Tab::Apk,
+            Tab::Journal => Tab::Clean,
         }
     }
 
@@ -68,7 +72,8 @@ impl Tab {
             Tab::Discover => 3,
             Tab::UserPkgs => 4,
             Tab::Apk => 5,
-            Tab::Journal => 6,
+            Tab::Clean => 6,
+            Tab::Journal => 7,
         }
     }
 }
@@ -311,6 +316,38 @@ impl ApkTab {
     }
 }
 
+pub struct CleanTab {
+    pub items: Vec<adb::CleanCandidate>,
+    pub sel: usize,
+    /// 勾选的路径（按路径存，删除成功后列表缩短也不会串位）。
+    pub checked: HashSet<String>,
+    pub loaded: bool,
+    pub scanning: bool,
+    pub trimming: bool,
+    pub deleting: bool,
+    /// 存储（已用, 总量）KB。
+    pub space: Option<(u64, u64)>,
+    pub delete_total: usize,
+    pub delete_done: usize,
+}
+
+impl CleanTab {
+    fn new() -> CleanTab {
+        CleanTab {
+            items: Vec::new(),
+            sel: 0,
+            checked: HashSet::new(),
+            loaded: false,
+            scanning: false,
+            trimming: false,
+            deleting: false,
+            space: None,
+            delete_total: 0,
+            delete_done: 0,
+        }
+    }
+}
+
 pub struct UserPkTab {
     pub items: Vec<UserPkg>,
     pub sel: usize,
@@ -430,6 +467,10 @@ pub enum ConfirmAction {
     /// 记录页：关掉开发者模式（会让 adb 断开）。
     DevOff,
     PkgAction { pkg: String, action: PkgAction, stage: String },
+    /// 清理页：清应用缓存。
+    CleanTrim,
+    /// 清理页：删除勾选的路径（已经过扫描器产生和路径校验）。
+    CleanDelete(Vec<String>),
     Quit,
 }
 
@@ -507,6 +548,11 @@ pub struct App {
     pub discover: DiscoverTab,
     pub userpk: UserPkTab,
     pub apktab: ApkTab,
+    pub clean: CleanTab,
+    /// 清理扫描批次号：换设备/重扫后丢弃旧结果。
+    clean_scan_seq: u64,
+    /// 清理删除的取消标志（Esc / 退出）。
+    clean_cancel: Arc<AtomicBool>,
     /// 全机已安装包（`pm list packages --user 0`），「用户包」页用。
     pub all_installed: Vec<String>,
     /// 其中用户自己装的（`pm list packages -3`）。
@@ -638,6 +684,9 @@ impl App {
                 loaded: false,
                 scanning: false,
             },
+            clean: CleanTab::new(),
+            clean_scan_seq: 0,
+            clean_cancel: Arc::new(AtomicBool::new(false)),
             all_installed: Vec::new(),
             third_party: HashSet::new(),
             preinstall: HashSet::new(),
@@ -764,6 +813,9 @@ impl App {
         self.discover.loaded = false;
         self.discover.scanned = 0;
         self.discover.sel = 0;
+        self.clean_cancel.store(false, Ordering::Relaxed);
+        self.clean_scan_seq = self.clean_scan_seq.wrapping_add(1);
+        self.clean = CleanTab::new();
         self.status = format!("已选择设备 {serial}");
         self.refresh_status();
         self.refresh_packages();
@@ -863,7 +915,10 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.running.is_some() || self.bulk.is_some()
+        self.running.is_some()
+            || self.bulk.is_some()
+            || self.clean.trimming
+            || self.clean.deleting
     }
 
     /// 步骤页标题里显示的引擎名：内置的解包目录名字太长，换成固定说法。
@@ -1389,6 +1444,96 @@ impl App {
                     self.next_install();
                 }
             }
+            Msg::CleanData { serial, seq, items, used_kb, total_kb } => {
+                if seq != self.clean_scan_seq || self.serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.clean.scanning = false;
+                self.clean.loaded = true;
+                self.clean.items = items;
+                self.clean.sel = 0;
+                self.clean.checked.clear();
+                if let (Some(u), Some(t)) = (used_kb, total_kb) {
+                    self.clean.space = Some((u, t));
+                }
+                if !self.clean.deleting && !self.clean.trimming {
+                    self.status = format!("清理扫描完成：{} 项", self.clean.items.len());
+                    self.status_tick = self.tick;
+                }
+            }
+            Msg::CleanTrimmed { serial, ok, msg, space } => {
+                self.clean.trimming = false;
+                if self.serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                if let Some(sp) = space {
+                    self.clean.space = Some(sp);
+                }
+                if ok {
+                    let first = msg
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("");
+                    let detail: String = if first.is_empty() {
+                        "已执行".to_string()
+                    } else {
+                        first.chars().take(60).collect()
+                    };
+                    self.log(format!("✔ 清理应用缓存：{msg}"));
+                    self.status = format!("清缓存完成：{detail}");
+                    self.status_tick = self.tick;
+                } else {
+                    let short: String = msg.replace('\n', " ").chars().take(90).collect();
+                    self.log(format!("✖ 清缓存失败：{msg}"));
+                    self.last_error = Some(format!("清缓存失败：{short}"));
+                }
+            }
+            Msg::CleanDeleted { serial, path, ok, msg } => {
+                if self.serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                self.clean.delete_done = self.clean.delete_done.saturating_add(1);
+                if ok {
+                    self.clean.items.retain(|i| i.path != path);
+                    self.clean.checked.remove(&path);
+                    self.clamp_clean_sel();
+                    self.log(format!("✔ 已删除 {path}"));
+                    if self.clean.delete_total > 0 {
+                        self.status = format!(
+                            "正在删除… {}/{}",
+                            self.clean.delete_done, self.clean.delete_total
+                        );
+                        self.status_tick = self.tick;
+                    }
+                } else {
+                    let short: String = msg.replace('\n', " ").chars().take(90).collect();
+                    self.log(format!("✖ 删除失败 {path}：{msg}"));
+                    self.last_error = Some(format!("删除 {path} 失败：{short}"));
+                }
+            }
+            Msg::CleanDeleteDone { serial, ok, failed, cancelled, space } => {
+                self.clean.deleting = false;
+                self.clean.delete_total = 0;
+                self.clean.delete_done = 0;
+                if self.serial.as_deref() != Some(serial.as_str()) {
+                    return;
+                }
+                if let Some(sp) = space {
+                    self.clean.space = Some(sp);
+                }
+                let summary = if cancelled {
+                    format!("清理已停止：成功 {ok}，失败 {failed}")
+                } else {
+                    format!("清理完成：成功 {ok}，失败 {failed}")
+                };
+                self.log(format!("—— {summary}"));
+                self.status = summary.clone();
+                self.status_tick = self.tick;
+                if failed > 0 {
+                    self.last_error = Some(format!("{summary}；失败原因见日志"));
+                }
+            }
             Msg::Error(e) => {
                 self.log(format!("错误：{e}"));
                 self.status = e;
@@ -1483,7 +1628,8 @@ impl App {
             KeyCode::Char('4') => self.goto(Tab::Discover),
             KeyCode::Char('5') => self.goto(Tab::UserPkgs),
             KeyCode::Char('6') => self.goto(Tab::Apk),
-            KeyCode::Char('7') => self.goto(Tab::Journal),
+            KeyCode::Char('7') => self.goto(Tab::Clean),
+            KeyCode::Char('8') => self.goto(Tab::Journal),
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::F(5) => self.restart_adb(),
@@ -1500,6 +1646,7 @@ impl App {
                 Tab::Packages => self.pkg_key(key.code),
                 Tab::Journal => self.journal_key(key.code),
                 Tab::Apk => self.apk_key(key.code),
+                Tab::Clean => self.clean_key(key.code),
                 Tab::Discover => self.discover_key(key.code),
                 Tab::UserPkgs => self.userpk_key(key.code),
             },
@@ -1520,6 +1667,12 @@ impl App {
             self.bulk_cancel.store(true, Ordering::Relaxed);
             self.status = "已请求停止批量操作（当前这一条会先跑完）".to_string();
             self.log("—— 已请求停止批量操作");
+        } else if self.clean.deleting {
+            self.clean_cancel.store(true, Ordering::Relaxed);
+            self.status = "已请求停止清理（当前这一项会先跑完）".to_string();
+            self.log("—— 已请求停止清理");
+        } else if self.clean.trimming {
+            self.status = "清缓存命令无法中途取消，请等它结束".to_string();
         }
     }
 
@@ -1548,6 +1701,15 @@ impl App {
                 self.refresh_discover();
             } else {
                 self.status = "先选设备".to_string();
+            }
+        }
+        if tab == Tab::Clean && !self.clean.loaded && !self.clean.scanning {
+            if self.serial.is_none() {
+                self.status = "先选设备".to_string();
+            } else if self.busy() {
+                self.status = "有任务在跑，等它结束再扫描清理项".to_string();
+            } else {
+                self.clean_scan();
             }
         }
     }
@@ -2149,6 +2311,192 @@ impl App {
         self.log(format!("▶ 安装 {name}"));
         self.status = format!("安装中… {name}");
         engine::spawn_install(self.adb_bin.clone(), serial, path, self.tx.clone());
+    }
+
+    fn clean_scan(&mut self) {
+        let Some(serial) = self.serial.clone() else {
+            self.status = "先选设备".to_string();
+            return;
+        };
+        if self.clean.scanning || self.busy() {
+            self.status = "有任务在跑，等它结束再扫描清理项".to_string();
+            return;
+        }
+        self.clean_scan_seq = self.clean_scan_seq.wrapping_add(1);
+        let seq = self.clean_scan_seq;
+        self.clean.scanning = true;
+        self.status = "正在扫描可清理的项目…".to_string();
+        self.status_tick = self.tick;
+        engine::spawn_clean_scan(self.adb_bin.clone(), serial, seq, self.tx.clone());
+    }
+
+    fn clamp_clean_sel(&mut self) {
+        let n = self.clean.items.len();
+        if n == 0 {
+            self.clean.sel = 0;
+        } else if self.clean.sel >= n {
+            self.clean.sel = n - 1;
+        }
+    }
+
+    fn move_clean(&mut self, delta: isize) {
+        let n = self.clean.items.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.clean.sel as isize;
+        self.clean.sel = (cur + delta).clamp(0, n as isize - 1) as usize;
+    }
+
+    fn selected_clean_paths(&self) -> Vec<String> {
+        self.clean
+            .items
+            .iter()
+            .filter(|i| self.clean.checked.contains(&i.path))
+            .map(|i| i.path.clone())
+            .collect()
+    }
+
+    fn clean_key(&mut self, code: KeyCode) {
+        if self.clean.deleting || self.clean.trimming {
+            self.status = "清理进行中，等它结束（Esc 可请求停止）".to_string();
+            self.status_tick = self.tick;
+            return;
+        }
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.move_clean(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_clean(1),
+            KeyCode::PageUp => self.move_clean(-10),
+            KeyCode::PageDown => self.move_clean(10),
+            KeyCode::Home => self.clean.sel = 0,
+            KeyCode::End => {
+                self.clean.sel = self.clean.items.len().saturating_sub(1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(item) = self.clean.items.get(self.clean.sel) {
+                    let path = item.path.clone();
+                    if !self.clean.checked.remove(&path) {
+                        self.clean.checked.insert(path);
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                if self.clean.items.is_empty() {
+                    return;
+                }
+                if self.clean.items.iter().all(|i| self.clean.checked.contains(&i.path)) {
+                    self.clean.checked.clear();
+                    self.status = "已取消全选".to_string();
+                } else {
+                    self.clean.checked =
+                        self.clean.items.iter().map(|i| i.path.clone()).collect();
+                    self.status = format!("已全选 {} 项", self.clean.items.len());
+                }
+                self.status_tick = self.tick;
+            }
+            KeyCode::Char('d') => self.ask_clean_delete(),
+            KeyCode::Char('c') => self.ask_clean_trim(),
+            KeyCode::Char('r') => self.clean_scan(),
+            _ => {}
+        }
+    }
+
+    fn ask_clean_trim(&mut self) {
+        let Some(serial) = self.serial.clone() else {
+            self.status = "先选设备".to_string();
+            return;
+        };
+        if self.busy() {
+            self.status = "有任务在跑，等它结束".to_string();
+            return;
+        }
+        let lines = vec![
+            format!("设备：{serial}"),
+            "执行：pm trim-caches（系统清理各应用的临时缓存）".to_string(),
+            "只清缓存，不动应用数据；应用下次打开会重建缓存。".to_string(),
+        ];
+        self.modal = Some(Modal::Confirm {
+            title: "清理应用缓存？".to_string(),
+            lines,
+            action: ConfirmAction::CleanTrim,
+        });
+    }
+
+    fn ask_clean_delete(&mut self) {
+        if self.busy() {
+            self.status = "有任务在跑，等它结束".to_string();
+            return;
+        }
+        let paths = self.selected_clean_paths();
+        if paths.is_empty() {
+            self.status = "先用空格勾选要删除的项目".to_string();
+            return;
+        }
+        let total: u64 = self
+            .clean
+            .items
+            .iter()
+            .filter(|i| self.clean.checked.contains(&i.path))
+            .map(|i| i.size_kb.unwrap_or(0))
+            .sum();
+        let mut lines = vec!["将删除以下项目（删除后不可恢复）：".to_string()];
+        for p in paths.iter().take(8) {
+            lines.push(format!("  {p}"));
+        }
+        if paths.len() > 8 {
+            lines.push(format!("  …等共 {} 项", paths.len()));
+        }
+        lines.push(format!("合计大小：{}", fmt_space(total)));
+        lines.push("按 y 确认删除，Esc 取消。".to_string());
+        self.modal = Some(Modal::Confirm {
+            title: format!("删除 {} 个清理项？", paths.len()),
+            lines,
+            action: ConfirmAction::CleanDelete(paths),
+        });
+    }
+
+    fn start_clean_delete(&mut self, paths: Vec<String>) {
+        let Some(serial) = self.serial.clone() else {
+            self.status = "先选设备".to_string();
+            return;
+        };
+        if self.busy() || paths.is_empty() {
+            return;
+        }
+        // 丢弃可能还在跑的旧扫描结果，免得删除完成后旧列表又把它加回来。
+        self.clean_scan_seq = self.clean_scan_seq.wrapping_add(1);
+        self.clean.scanning = false;
+        self.clean_cancel.store(false, Ordering::Relaxed);
+        self.clean.deleting = true;
+        self.clean.delete_total = paths.len();
+        self.clean.delete_done = 0;
+        self.log(format!("▶ 删除 {} 个清理项", paths.len()));
+        self.status = format!("正在删除清理项… 0/{}", paths.len());
+        self.status_tick = self.tick;
+        engine::spawn_clean_delete(
+            self.adb_bin.clone(),
+            serial,
+            paths,
+            self.clean_cancel.clone(),
+            self.tx.clone(),
+        );
+    }
+
+    fn start_clean_trim(&mut self) {
+        let Some(serial) = self.serial.clone() else {
+            self.status = "先选设备".to_string();
+            return;
+        };
+        if self.busy() {
+            return;
+        }
+        self.clean_scan_seq = self.clean_scan_seq.wrapping_add(1);
+        self.clean.scanning = false;
+        self.clean.trimming = true;
+        self.log("▶ 清理应用缓存（pm trim-caches）");
+        self.status = "正在清理应用缓存…".to_string();
+        self.status_tick = self.tick;
+        engine::spawn_clean_trim(self.adb_bin.clone(), serial, self.tx.clone());
     }
 
     fn userpk_quick(&mut self, action: PkgAction) {
@@ -2977,7 +3325,19 @@ impl App {
                 }
                 _ => Some(Modal::Input { title, value, target }),
             },
-            Modal::Devices => match key.code {
+            Modal::Devices => {
+                if self.clean.deleting || self.clean.trimming {
+                    return match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => None,
+                        _ => {
+                            self.status =
+                                "清理进行中，等它结束再切换/刷新设备".to_string();
+                            self.status_tick = self.tick;
+                            Some(Modal::Devices)
+                        }
+                    };
+                }
+                match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.device_sel = self.device_sel.saturating_sub(1);
                     Some(Modal::Devices)
@@ -3054,6 +3414,7 @@ impl App {
                 }
                 KeyCode::Esc | KeyCode::Char('q') => None,
                 _ => Some(Modal::Devices),
+                }
             },
             Modal::Actions { pkg, note, system, status, sel, stage } => {
                 let menu = self.action_menu(&pkg, status, system);
@@ -3704,12 +4065,15 @@ impl App {
                 self.start_bulk(vec![(pkg, action)], "发现".to_string());
             }
             ConfirmAction::DevOff => self.start_dev_off(),
+            ConfirmAction::CleanTrim => self.start_clean_trim(),
+            ConfirmAction::CleanDelete(paths) => self.start_clean_delete(paths),
             ConfirmAction::Quit => {
                 if let Some(r) = &self.running {
                     r.kill();
                 }
                 // 批量线程自己轮询这个标志；已发出的那一条 adb 命令会跑完并写回记录。
                 self.bulk_cancel.store(true, Ordering::Relaxed);
+                self.clean_cancel.store(true, Ordering::Relaxed);
                 self.quit = true;
             }
         }
@@ -3770,6 +4134,17 @@ impl Drop for App {
             r.kill();
         }
         self.bulk_cancel.store(true, Ordering::Relaxed);
+        self.clean_cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn fmt_space(kb: u64) -> String {
+    if kb >= 1024 * 1024 {
+        format!("{:.2} GB", kb as f64 / 1024.0 / 1024.0)
+    } else if kb >= 1024 {
+        format!("{:.1} MB", kb as f64 / 1024.0)
+    } else {
+        format!("{kb} KB")
     }
 }
 

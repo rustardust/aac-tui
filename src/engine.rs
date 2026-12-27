@@ -127,6 +127,33 @@ pub enum Msg {
         ok: bool,
         msg: String,
     },
+    /// 清理页：扫描结果（seq 用来丢弃过期结果）。
+    CleanData {
+        serial: String,
+        seq: u64,
+        items: Vec<adb::CleanCandidate>,
+        used_kb: Option<u64>,
+        total_kb: Option<u64>,
+    },
+    CleanTrimmed {
+        serial: String,
+        ok: bool,
+        msg: String,
+        space: Option<(u64, u64)>,
+    },
+    CleanDeleted {
+        serial: String,
+        path: String,
+        ok: bool,
+        msg: String,
+    },
+    CleanDeleteDone {
+        serial: String,
+        ok: usize,
+        failed: usize,
+        cancelled: bool,
+        space: Option<(u64, u64)>,
+    },
     Error(String),
 }
 
@@ -892,5 +919,91 @@ pub fn spawn_apk_scan(paths: Vec<PathBuf>, tx: Sender<Msg>) {
             let _ = tx.send(Msg::ApkInfo { path, info });
         }
         let _ = tx.send(Msg::ApkScanDone);
+    });
+}
+
+/// 清理页：后台扫描候选项和存储占用。
+pub fn spawn_clean_scan(adb_bin: String, serial: String, seq: u64, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let items = adb::scan_clean(&adb_bin, &serial);
+        let space = adb::storage_space(&adb_bin, &serial);
+        let (used_kb, total_kb) = match space {
+            Some((u, t)) => (Some(u), Some(t)),
+            None => (None, None),
+        };
+        let _ = tx.send(Msg::CleanData {
+            serial,
+            seq,
+            items,
+            used_kb,
+            total_kb,
+        });
+    });
+}
+
+/// 清理页：全局清应用缓存（pm trim-caches）。
+pub fn spawn_clean_trim(adb_bin: String, serial: String, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let result = adb::trim_caches(&adb_bin, &serial);
+        let space = adb::storage_space(&adb_bin, &serial);
+        let (ok, msg) = match result {
+            Ok(m) => (true, m),
+            Err(e) => (false, e),
+        };
+        let _ = tx.send(Msg::CleanTrimmed {
+            serial,
+            ok,
+            msg,
+            space,
+        });
+    });
+}
+
+/// 清理页：逐个删除勾选路径（每条都经 adb::valid_clean_path 校验）。
+pub fn spawn_clean_delete(
+    adb_bin: String,
+    serial: String,
+    paths: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Msg>,
+) {
+    thread::spawn(move || {
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        let mut cancelled = false;
+        for path in paths {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            match adb::remove_clean_path(&adb_bin, &serial, &path) {
+                Ok(_) => {
+                    ok += 1;
+                    let _ = tx.send(Msg::CleanDeleted {
+                        serial: serial.clone(),
+                        path,
+                        ok: true,
+                        msg: String::new(),
+                    });
+                }
+                Err(e) => {
+                    failed += 1;
+                    let _ = tx.send(Msg::CleanDeleted {
+                        serial: serial.clone(),
+                        path,
+                        ok: false,
+                        msg: e,
+                    });
+                }
+            }
+        }
+        let space = adb::storage_space(&adb_bin, &serial);
+        let _ = tx.send(Msg::CleanDeleteDone {
+            serial,
+            ok,
+            failed,
+            cancelled,
+            space,
+        });
     });
 }

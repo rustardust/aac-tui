@@ -7,7 +7,8 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{App, DiscoverOnly, Modal, PkgStatus, StepState, Tab};
+use crate::adb;
+use crate::app::{fmt_space, App, DiscoverOnly, Modal, PkgStatus, StepState, Tab};
 
 const ACCENT: Color = Color::Cyan;
 const OK: Color = Color::Green;
@@ -33,6 +34,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Discover => draw_discover(f, chunks[1], app),
         Tab::UserPkgs => draw_userpk(f, chunks[1], app),
         Tab::Apk => draw_apk(f, chunks[1], app),
+        Tab::Clean => draw_clean(f, chunks[1], app),
     }
     draw_footer(f, chunks[2], app);
     if let Some(modal) = &app.modal {
@@ -53,7 +55,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Line::from(" 4 发现 "),
         Line::from(" 5 用户包 "),
         Line::from(" 6 装 APK "),
-        Line::from(" 7 记录 "),
+        Line::from(" 7 清理 "),
+        Line::from(" 8 记录 "),
     ])
     .select(app.tab.index())
     .style(Style::default().fg(DIM))
@@ -92,6 +95,17 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             b.done,
             b.total
         )
+    } else if app.clean.deleting {
+        format!(
+            "{} 清理 {}/{} · ",
+            spinner(app.tick),
+            app.clean.delete_done,
+            app.clean.delete_total
+        )
+    } else if app.clean.trimming {
+        format!("{} 清缓存 · ", spinner(app.tick))
+    } else if app.clean.scanning {
+        format!("{} 扫描清理 · ", spinner(app.tick))
     } else {
         String::new()
     };
@@ -129,6 +143,9 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Tab::UserPkgs => "y 厂商预装/手动安装 · d 停用 · e 启用 · o/Enter 菜单 · / 搜索 · r 重读 · F5 刷新 adb",
         Tab::Apk => {
             "Enter 装这一个 · a 全部装一遍 · / 搜索 · r 重扫 · 批量的放 ~/Downloads/aac-tui-apks"
+        }
+        Tab::Clean => {
+            "Space 勾选 · a 全选/清空 · d 删除勾选 · c 清应用缓存 · r 重扫 · Esc 停清理"
         }
     };
     let cols = Layout::horizontal([Constraint::Min(20), Constraint::Length(80)]).split(area);
@@ -637,6 +654,122 @@ fn draw_apk(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_stateful_widget(table, inner, &mut state);
 }
 
+fn draw_clean(f: &mut Frame, area: Rect, app: &mut App) {
+    let c = &app.clean;
+    let checked: Vec<&adb::CleanCandidate> = c
+        .items
+        .iter()
+        .filter(|i| c.checked.contains(&i.path))
+        .collect();
+    let checked_kb: u64 = checked.iter().map(|i| i.size_kb.unwrap_or(0)).sum();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Indexed(240)))
+        .title(Span::styled(
+            format!(
+                " 清理：可清理 {} 项 · 约 {} · 已勾选 {} 项（{}） ",
+                c.items.len(),
+                fmt_space(c.items.iter().map(|i| i.size_kb.unwrap_or(0)).sum()),
+                checked.len(),
+                fmt_space(checked_kb),
+            ),
+            Style::default().fg(ACCENT),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut space = match c.space {
+        Some((used, total)) => format!(
+            "存储：已用 {} / 共 {} · 可用 {}",
+            fmt_space(used),
+            fmt_space(total),
+            fmt_space(total.saturating_sub(used))
+        ),
+        None => "存储：未知（按 r 重新扫描）".to_string(),
+    };
+    if c.deleting {
+        space.push_str(&format!(
+            "  ·  {} 正在删除… {}/{}",
+            spinner(app.tick),
+            c.delete_done,
+            c.delete_total
+        ));
+    } else if c.trimming {
+        space.push_str(&format!("  ·  {} 正在清理应用缓存…", spinner(app.tick)));
+    } else if c.scanning {
+        space.push_str(&format!("  ·  {} 正在扫描可清理的项目…", spinner(app.tick)));
+    }
+
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(inner);
+    f.render_widget(Paragraph::new(space).style(Style::default().fg(DIM)), rows[0]);
+
+    if app.serial.is_none() {
+        f.render_widget(
+            Paragraph::new("先选设备（D 重新扫描）。清理只针对当前设备的存储。")
+                .style(Style::default().fg(DIM)),
+            rows[1],
+        );
+        return;
+    }
+    if c.items.is_empty() {
+        let text = if !c.loaded && c.scanning {
+            format!("{} 正在扫描可清理的项目…", spinner(app.tick))
+        } else if !c.loaded {
+            "按 r 扫描可清理项目。".to_string()
+        } else {
+            "没有发现可清理的项目。\n\n扫描范围：\n  · 卸载残留：Android/data、obb、media 下找不到对应安装包的目录\n  · 下载目录：/sdcard/Download 里的 apk / apks / xapk / apkm\n  · 缩略图缓存：/sdcard/DCIM/.thumbnails\n\n按 c 清理应用缓存 · r 重新扫描".to_string()
+        };
+        f.render_widget(Paragraph::new(text).style(Style::default().fg(DIM)), rows[1]);
+        return;
+    }
+
+    let table_rows: Vec<Row> = c
+        .items
+        .iter()
+        .map(|it| {
+            let is_checked = c.checked.contains(&it.path);
+            let mark = if is_checked { "[x]" } else { "[ ]" };
+            let mark_style = if is_checked {
+                Style::default().fg(OK).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(DIM)
+            };
+            let size = it
+                .size_kb
+                .map(fmt_space)
+                .unwrap_or_else(|| "?".to_string());
+            Row::new(vec![
+                Cell::from(mark).style(mark_style),
+                Cell::from(it.kind.label()).style(Style::default().fg(WARN)),
+                Cell::from(size).style(Style::default().fg(DIM)),
+                Cell::from(fit(&it.path, 60)),
+                Cell::from(fit(&it.note, 40)).style(Style::default().fg(DIM)),
+            ])
+        })
+        .collect();
+    let header = Row::new(vec!["勾选", "类型", "大小", "路径", "说明"])
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Length(4),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Min(30),
+        Constraint::Length(28),
+    ];
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .row_highlight_style(
+            Style::default()
+                .bg(SEL_BG)
+                .fg(SEL_FG)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    let mut state = TableState::default();
+    state.select(Some(c.sel.min(c.items.len().saturating_sub(1))));
+    f.render_stateful_widget(table, rows[1], &mut state);
+}
+
 fn draw_userpk(f: &mut Frame, area: Rect, app: &mut App) {
     let (pre, man, off) = app.userpk.counts();
     let query = if app.userpk.query.trim().is_empty() {
@@ -1099,7 +1232,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
         }
         Modal::Help => {
-            let rect = centered(area, 84, 40);
+            let rect = centered(area, 84, 58);
             f.render_widget(Clear, rect);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1109,7 +1242,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
             f.render_widget(block, rect);
             let text = vec![
                 Line::styled("全局", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Line::raw("  1~7 或 Tab        切换页面        ? 帮助    q 退出"),
+                Line::raw("  1~8 或 Tab        切换页面        ? 帮助    q 退出"),
                 Line::raw("  D                 设备列表（Enter 选；w 无线连接 · p 无线配对 · d 断开无线 · r 重扫）"),
                 Line::raw("  Esc               中止当前步骤 / 停止批量（手机上的改动不回滚）"),
                 Line::raw("  F5                重启 adb（kill-server → start-server）并重连"),
@@ -1169,8 +1302,13 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &App, modal: &Modal) {
                 Line::raw("  / 搜索文件名或包名 · r 重扫目录 · 批量目录 ~/Downloads/aac-tui-apks"),
                 Line::raw("  卸载包之前程序会先把安装包备份到 apks/<序列号>/，装不回来就靠它"),
                 Line::raw(""),
+                Line::styled("清理（第 7 个标签）", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Line::raw("  Space/Enter 勾选 · a 全选/清空 · d 删除勾选（不可恢复，会先确认）"),
+                Line::raw("  c 清理应用缓存（pm trim-caches，只清缓存） · r 重新扫描 · Esc 停止清理"),
+                Line::raw("  扫描：卸载残留的 Android/data|obb|media、下载目录安装包、缩略图缓存"),
+                Line::raw(""),
                 Line::styled(
-                    "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚。",
+                    "安全：所有操作都走 adb，逐条写入 journal；停用/卸载可回滚（清理页删除文件不写入 journal，不可回滚）。",
                     Style::default().fg(WARN),
                 ),
             ];
