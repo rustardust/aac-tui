@@ -457,42 +457,49 @@ pub fn spawn_bulk(
             let prev = adb::pkg_state(&adb_bin, &serial, &pkg)
                 .map(|s| s.describe())
                 .unwrap_or_else(|_| "?".to_string());
-            let result = match action {
-                BulkAction::Disable => adb::disable_pkg(&adb_bin, &serial, &pkg),
-                BulkAction::Enable => adb::enable_pkg(&adb_bin, &serial, &pkg),
-                BulkAction::Restore => adb::restore_pkg(&adb_bin, &serial, &pkg),
-            };
-            thread::sleep(Duration::from_millis(180));
-            let after_state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
-            let after = after_state
-                .as_ref()
-                .map(|s| s.describe())
-                .unwrap_or_else(|| "?".to_string());
-            let (ok, msg) = match result {
-                Ok(out) => {
-                    let verified = match action {
-                        BulkAction::Disable => {
-                            after_state.as_ref().map(|s| s.is_disabled()).unwrap_or(false)
-                        }
-                        BulkAction::Enable | BulkAction::Restore => {
-                            after_state.as_ref().map(|s| s.is_active()).unwrap_or(false)
-                        }
-                    };
-                    if verified {
-                        (true, format!("{}. 现在：{after}", action.past()))
-                    } else {
-                        let detail = out.trim().lines().last().unwrap_or("").to_string();
-                        (false, format!("命令已执行，但状态仍为「{after}」{detail}"))
-                    }
+            let (ok, journal_action, msg, after) = match action {
+                BulkAction::Disable => {
+                    let (ok, journal_action, msg, after) =
+                        disable_with_fallback(&adb_bin, &serial, &pkg, &prev);
+                    (ok, journal_action.to_string(), msg, after)
                 }
-                Err(e) => (false, e),
+                BulkAction::Enable | BulkAction::Restore => {
+                    let result = if action == BulkAction::Enable {
+                        adb::enable_pkg(&adb_bin, &serial, &pkg)
+                    } else {
+                        adb::restore_pkg(&adb_bin, &serial, &pkg)
+                    };
+                    thread::sleep(Duration::from_millis(180));
+                    let after_state = adb::pkg_state(&adb_bin, &serial, &pkg).ok();
+                    let after = after_state
+                        .as_ref()
+                        .map(|s| s.describe())
+                        .unwrap_or_else(|| "?".to_string());
+                    let (ok, msg) = match result {
+                        Ok(out) => {
+                            let verified = after_state
+                                .as_ref()
+                                .map(|s| s.is_active())
+                                .unwrap_or(false);
+                            if verified {
+                                (true, format!("{}. 现在：{after}", action.past()))
+                            } else {
+                                let detail =
+                                    out.trim().lines().last().unwrap_or("").to_string();
+                                (false, format!("命令已执行，但状态仍为「{after}」{detail}"))
+                            }
+                        }
+                        Err(e) => (false, e),
+                    };
+                    (ok, action.verb().to_string(), msg, after)
+                }
             };
             let entry = Entry {
                 ts: now_ts(),
                 serial: serial.clone(),
                 pkg: pkg.clone(),
                 stage: stage.clone(),
-                action: action.verb().to_string(),
+                action: journal_action,
                 ok,
                 prev,
                 now: after.clone(),
@@ -532,6 +539,7 @@ pub fn spawn_pkg_action(
             PkgAction::Info => "info",
         }
         .to_string();
+        let mut ui_action = action;
 
         let (ok, msg, after) = match action {
             PkgAction::Launch => match adb::launch_pkg(&adb_bin, &serial, &pkg) {
@@ -557,13 +565,8 @@ pub fn spawn_pkg_action(
                 }
                 Err(e) => (false, e, prev.clone()),
             },
-            PkgAction::Enable | PkgAction::Disable => {
-                let enabled = action == PkgAction::Enable;
-                let result = if enabled {
-                    adb::enable_pkg(&adb_bin, &serial, &pkg)
-                } else {
-                    adb::disable_pkg(&adb_bin, &serial, &pkg)
-                };
+            PkgAction::Enable => {
+                let result = adb::enable_pkg(&adb_bin, &serial, &pkg);
                 match result {
                     Ok(out) => {
                         thread::sleep(Duration::from_millis(180));
@@ -574,10 +577,10 @@ pub fn spawn_pkg_action(
                             .unwrap_or_else(|| "?".to_string());
                         let verified = state
                             .as_ref()
-                            .map(|s| if enabled { s.is_active() } else { s.is_disabled() })
+                            .map(|s| s.is_active())
                             .unwrap_or(false);
                         let msg = if verified {
-                            format!("{}. 现在：{after}", if enabled { "已启用" } else { "已停用" })
+                            format!("已启用。现在：{after}")
                         } else {
                             let detail = out.trim().lines().last().unwrap_or("").to_string();
                             format!("命令已执行，但状态仍为「{after}」{detail}")
@@ -586,6 +589,16 @@ pub fn spawn_pkg_action(
                     }
                     Err(e) => (false, e, prev.clone()),
                 }
+            }
+            PkgAction::Disable => {
+                let (ok, journal, msg, after) =
+                    disable_with_fallback(&adb_bin, &serial, &pkg, &prev);
+                journal_action = journal.to_string();
+                if journal == "uninstall-keep" {
+                    // 停用被拒后实际做了卸载：让界面按卸载处理（清掉表单/用户包里的占位）。
+                    ui_action = PkgAction::Uninstall;
+                }
+                (ok, msg, after)
             }
             PkgAction::Info => (true, "已读取软件信息".to_string(), prev.clone()),
             PkgAction::ClearData => match adb::clear_data(&adb_bin, &serial, &pkg) {
@@ -687,8 +700,66 @@ pub fn spawn_pkg_action(
         if let Err(e) = journal::append(&journal_path, &entry) {
             let _ = tx.send(Msg::Error(format!("写记录失败：{e}")));
         }
-        let _ = tx.send(Msg::PkgAction { pkg, action, ok, msg });
+        let _ = tx.send(Msg::PkgAction { pkg, action: ui_action, ok, msg });
     });
+}
+
+/// 停用并校验；被 ROM 拦截或命令没生效时自动改为无 root 兜底：
+/// 先备份 APK，再卸载到当前用户（`-k` 保留数据，之后可用「恢复」装回）。
+/// 返回值：`(是否成功, 写进 journal 的动作名, 提示文字, 操作后状态)`。
+fn disable_with_fallback(
+    adb_bin: &str,
+    serial: &str,
+    pkg: &str,
+    prev: &str,
+) -> (bool, &'static str, String, String) {
+    let rejected = match adb::disable_pkg(adb_bin, serial, pkg) {
+        Ok(out) => {
+            thread::sleep(Duration::from_millis(180));
+            let state = adb::pkg_state(adb_bin, serial, pkg).ok();
+            let after = state
+                .as_ref()
+                .map(|s| s.describe())
+                .unwrap_or_else(|| "?".to_string());
+            if state.as_ref().map(|s| s.is_disabled()).unwrap_or(false) {
+                return (true, "disable", format!("已停用。现在：{after}"), after);
+            }
+            let detail = out.trim().lines().last().unwrap_or("");
+            format!("命令没有生效（现在：{after}）{detail}")
+        }
+        Err(e) => e,
+    };
+
+    let fallback = adb::uninstall_with_backup(adb_bin, serial, pkg);
+    thread::sleep(Duration::from_millis(180));
+    let state = adb::pkg_state(adb_bin, serial, pkg).ok();
+    let after = state
+        .as_ref()
+        .map(|s| s.describe())
+        .unwrap_or_else(|| "?".to_string());
+    let gone = state.as_ref().map(|s| !s.installed).unwrap_or(false)
+        || fallback
+            .as_ref()
+            .map(|out| out.contains("Success"))
+            .unwrap_or(false);
+    if gone {
+        let after = if after == "?" { "未安装".to_string() } else { after };
+        (
+            true,
+            "uninstall-keep",
+            format!(
+                "系统拒绝停用（{rejected}）；已自动备份 APK 并卸载到当前用户（保留数据），可用「恢复」装回"
+            ),
+            after,
+        )
+    } else {
+        let why = match fallback {
+            Ok(out) => format!("自动卸载没有生效：{}", out.trim()),
+            Err(e) => format!("自动卸载也失败：{e}"),
+        };
+        let after = if after == "?" { prev.to_string() } else { after };
+        (false, "disable", format!("停用失败：{rejected}；{why}"), after)
+    }
 }
 
 #[cfg(test)]
@@ -727,6 +798,77 @@ mod tests {
         assert!(output.contains("host=[none]"), "{output}");
         assert!(output.contains("leftover=[none]"), "{output}");
         assert!(output.contains("kept=[yes]"), "{output}");
+    }
+
+    #[test]
+    fn disable_falls_back_to_uninstall_when_system_rejects() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("aac-fallback-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script = tmp.join("adb");
+        let ok_mark = tmp.join("ok.disabled");
+        let gone_mark = tmp.join("blocked.gone");
+        let body = format!(
+            r#"#!/bin/sh
+OK='{ok}'
+GONE='{gone}'
+LAST=""
+for a in "$@"; do LAST="$a"; done
+case "$*" in
+  *"pm disable-user --user 0 com.ok"*)
+    : > "$OK"; echo "Package com.ok new state: disabled-user" ;;
+  *"pm disable-user --user 0 com.blocked"*)
+    echo "java.lang.SecurityException: Cannot disable system packages." >&2; exit 1 ;;
+  *"dumpsys package com.ok"*)
+    if [ -f "$OK" ]; then echo "    User 0: installed=true enabled=3"; else echo "    User 0: installed=true enabled=0"; fi ;;
+  *"dumpsys package com.blocked"*)
+    if [ -f "$GONE" ]; then echo "Unable to find package: com.blocked"; else echo "    User 0: installed=true enabled=0"; fi ;;
+  *"pm path com.blocked"*)
+    echo "package:/system/app/Blocked/Blocked.apk" ;;
+  *"pull /system/app/Blocked/Blocked.apk"*)
+    echo apk > "$LAST" ;;
+  *"pm uninstall -k --user 0 com.blocked"*)
+    : > "$GONE"; echo "Success" ;;
+  *)
+    exit 1 ;;
+esac
+"#,
+            ok = ok_mark.display(),
+            gone = gone_mark.display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&script, perm).unwrap();
+        let adb = script.to_string_lossy().to_string();
+
+        std::env::set_var("XDG_STATE_HOME", tmp.join("state"));
+
+        // 正常停用：不会被兜底成卸载。
+        let (ok, action, msg, after) = disable_with_fallback(&adb, "S1", "com.ok", "启用中");
+        assert!(ok, "{msg}");
+        assert_eq!(action, "disable");
+        assert_eq!(after, "已停用");
+        assert!(msg.contains("已停用"), "{msg}");
+
+        // 厂商拦截：自动备份 APK 后卸载到当前用户（-k），记成卸载保留数据。
+        let (ok, action, msg, after) =
+            disable_with_fallback(&adb, "S1", "com.blocked", "启用中");
+        assert!(ok, "{msg}");
+        assert_eq!(action, "uninstall-keep");
+        assert_eq!(after, "未安装");
+        assert!(msg.contains("系统拒绝停用"), "{msg}");
+        assert!(msg.contains("已自动备份 APK"), "{msg}");
+        assert!(msg.contains("保留数据"), "{msg}");
+        let backup = tmp.join("state/aac-tui/apks/S1/com.blocked.apk");
+        assert!(backup.is_file(), "{} 应该存在", backup.display());
+
+        std::env::remove_var("XDG_STATE_HOME");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

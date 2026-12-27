@@ -2603,6 +2603,12 @@ impl App {
         if action == PkgAction::Uninstall {
             lines.push("注意：会连应用数据一起删除，不能靠 journal 恢复数据。".to_string());
         }
+        if action == PkgAction::Disable {
+            lines.push(
+                "若系统拒绝停用，会自动备份 APK 并卸载到当前用户（保留数据，可用「恢复」装回）。"
+                    .to_string(),
+            );
+        }
         lines.push(String::new());
         lines.push("结果会写入 journal；停用/卸载可回滚。".to_string());
         lines.push("按 y 确认，Esc 取消。".to_string());
@@ -2720,7 +2726,7 @@ impl App {
             String::new(),
             match action {
                 BulkAction::Disable => {
-                    "y = 只停用这一次（pm disable-user），不写表单；记录写入 journal，可回滚。"
+                    "y = 只停用这一次（pm disable-user；系统拒绝时自动备份 APK 并卸载到当前用户，保留数据），不写表单；记录写入 journal，可回滚。"
                 }
                 BulkAction::Enable => "y = 只启用这一次（pm enable），不写表单；记录写入 journal。",
                 BulkAction::Restore => "y = 只恢复这一次（install-existing，预装包会回预装目录重装），不写表单。",
@@ -3493,6 +3499,12 @@ impl App {
             BulkAction::Enable => "会执行 pm enable；同样写入 journal。".to_string(),
             BulkAction::Restore => "会执行 cmd package install-existing；预装包（/product/preinstall）找不到时用原 APK 重装。".to_string(),
         });
+        if action == BulkAction::Disable {
+            lines.push(
+                "若系统拒绝停用，会自动备份 APK 并卸载到当前用户（保留数据，可用「恢复」装回）。"
+                    .to_string(),
+            );
+        }
         lines.push("按 y 确认，Esc 取消。".to_string());
 
         self.modal = Some(Modal::Confirm {

@@ -67,6 +67,12 @@ aac-tui [--engine <引擎目录>] [--form <表单文件>] \
 和本程序用 `pm disable-user` 关掉的（`enabled=3`）分开显示，免得回滚时搞混。
 用户/本程序停用的（`enabled=3`）在发现页显示为「用户停用」。
 
+**停用被系统拒绝时**：部分 ROM（小米 HyperOS、vivo、部分 OPPO）会拦截 `pm disable-user`
+（报 `SecurityException: Cannot disable system packages`，或命令返回成功但状态没变）。
+程序会自动先备份 APK，再改用无 root 的 `pm uninstall -k --user 0` 把包卸载到当前用户
+（保留数据）；这次操作在 journal 里记作「卸载保留数据」/回执里的「卸载」，之后照常用
+「恢复」装回。备份或卸载也失败时，两条原因都会显示出来，不会再把没生效当成成功。
+
 「用户包」页只列用户应用（不含系统应用），按 `y` 在两组之间切换：
 **厂商预装**（APK 在 `/product/preinstall/<产品名>/` 这类目录里，首次开机装成普通用户应用，
 所以 `pm list packages -s` 里没有它、`-3` 里反而有）和 **手动安装**（`-3` 里
